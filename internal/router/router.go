@@ -91,6 +91,7 @@ type RouterParams struct {
 	MCPServer                    *mcpserver.Server
 	RedisClient                  *redis.Client
 	DataSourceHandler            *handler.DataSourceHandler
+	DatabaseAccessHandler        *handler.DatabaseAccessHandler
 	DataSourceCredentialsHandler *handler.DataSourceCredentialsHandler
 	WeKnoraCloudHandler          *handler.WeKnoraCloudHandler
 	WikiPageHandler              *handler.WikiPageHandler
@@ -328,6 +329,12 @@ func NewRouter(params RouterParams) *gin.Engine {
 		RegisterEmbedChannelRoutes(v1, params.EmbedChannelHandler, rbacGuards)
 		RegisterMCPEndpointRoutes(v1, params.MCPEndpointHandler, rbacGuards)
 		RegisterDataSourceRoutes(v1, params.DataSourceHandler, params.DataSourceCredentialsHandler, rbacGuards)
+		if params.DatabaseAccessHandler != nil {
+			dbAccess := rbacGuards.apiKeyGroup(v1.Group("/datasource"), apiKeyManageDataSources(apiKeyFullAccess()))
+			dbAccess.POST("/:id/query", rbacGuards.Viewer(), params.DatabaseAccessHandler.Query)
+			dbAccess.POST("/:id/generate-sql", rbacGuards.Viewer(), params.DatabaseAccessHandler.GenerateSQL)
+			dbAccess.POST("/:id/preview", rbacGuards.Contributor(), params.DatabaseAccessHandler.Preview)
+		}
 		RegisterWeKnoraCloudRoutes(v1, params.WeKnoraCloudHandler, rbacGuards)
 		RegisterWikiPageRoutes(v1, params.WikiPageHandler, rbacGuards)
 		RegisterMemoryRoutes(v1, params.MemoryHandler, rbacGuards)

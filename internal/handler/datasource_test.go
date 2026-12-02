@@ -17,11 +17,19 @@ type stubDataSourceService struct {
 	interfaces.DataSourceService
 	getSyncLogs         func(ctx context.Context, dsID string, limit int, offset int) ([]*types.SyncLog, error)
 	getDataSource       func(ctx context.Context, id string) (*types.DataSource, error)
+	listResources       func(ctx context.Context, id, parent string) ([]types.Resource, error)
 	listRedmineProjects func(
 		ctx context.Context,
 		dataSourceID string,
 		credentials map[string]interface{},
 	) ([]types.Resource, error)
+}
+
+func (s *stubDataSourceService) ListAvailableResources(ctx context.Context, id, parent string) ([]types.Resource, error) {
+	if s.listResources != nil {
+		return s.listResources(ctx, id, parent)
+	}
+	return nil, nil
 }
 
 func (s *stubDataSourceService) GetSyncLogs(ctx context.Context, dsID string, limit int, offset int) ([]*types.SyncLog, error) {
@@ -72,8 +80,29 @@ func newDataSourceTestRouter(h *DataSourceHandler) *gin.Engine {
 		c.Next()
 	})
 	r.GET("/datasource/:id/logs", h.GetSyncLogs)
+	r.GET("/datasource/:id/resources", h.ListAvailableResources)
 	r.POST("/datasource/redmine/projects", h.ListRedmineProjects)
 	return r
+}
+
+func TestDataSourceResourcesReportsCredentialDecryptionFailure(t *testing.T) {
+	svc := &stubDataSourceService{
+		getDataSource: func(context.Context, string) (*types.DataSource, error) {
+			return &types.DataSource{KnowledgeBaseID: "kb"}, nil
+		},
+		listResources: func(context.Context, string, string) ([]types.Resource, error) {
+			return nil, types.ErrDatabaseCredentialsDecrypt
+		},
+	}
+	kb := &stubKBServiceForDS{getByID: func(context.Context, string) (*types.KnowledgeBase, error) {
+		return &types.KnowledgeBase{ID: "kb", TenantID: 1}, nil
+	}}
+	req := withDSCtx(httptest.NewRequest(http.MethodGet, "/datasource/one/resources", nil), 1)
+	w := httptest.NewRecorder()
+	newDataSourceTestRouter(NewDataSourceHandler(svc, kb)).ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "SYSTEM_AES_KEY") {
+		t.Fatalf("unexpected response: %d %s", w.Code, w.Body.String())
+	}
 }
 
 func withDSCtx(req *http.Request, tenantID uint64) *http.Request {

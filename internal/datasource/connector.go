@@ -332,6 +332,32 @@ var ConnectorMetadataRegistry = map[string]ConnectorMetadata{
 		AuthType:     "api_key",
 		Capabilities: []string{"incremental", "hierarchical"},
 	},
+	types.ConnectorTypePostgresDictionary: {
+		Type:         types.ConnectorTypePostgresDictionary,
+		Name:         "PostgreSQL Data Dictionary",
+		Description:  "Sync approved PostgreSQL metadata to a Wiki knowledge base",
+		Priority:     15,
+		AuthType:     "password",
+		Capabilities: []string{"incremental", "deletion_sync"},
+	},
+	types.ConnectorTypeMySQLDictionary: {
+		Type:         types.ConnectorTypeMySQLDictionary,
+		Name:         "MySQL Data Dictionary",
+		Description:  "Sync approved MySQL metadata to a Wiki knowledge base",
+		Priority:     16,
+		AuthType:     "password",
+		Capabilities: []string{"incremental", "deletion_sync"},
+	},
+	types.ConnectorTypePostgresDatabase: {
+		Type: types.ConnectorTypePostgresDatabase, Name: "PostgreSQL Knowledge",
+		Description: "Sync approved PostgreSQL rows into knowledge documents",
+		Priority: 17, AuthType: "password", Capabilities: []string{"incremental", "deletion_sync"},
+	},
+	types.ConnectorTypeMySQLDatabase: {
+		Type: types.ConnectorTypeMySQLDatabase, Name: "MySQL Knowledge",
+		Description: "Sync approved MySQL rows into knowledge documents",
+		Priority: 18, AuthType: "password", Capabilities: []string{"incremental", "deletion_sync"},
+	},
 }
 
 // ListAvailableConnectors returns all available connector metadata

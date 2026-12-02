@@ -8,6 +8,61 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestPostgresDictionaryCredentialsFailClosed(t *testing.T) {
+	cfg := &DataSourceConfig{
+		Type: ConnectorTypePostgresDictionary,
+		Credentials: map[string]any{
+			"host": "10.0.0.20", "port": "5432", "database": "support",
+			"username": "dictionary_user", "password": "fixture-password",
+		},
+	}
+	t.Setenv("SYSTEM_AES_KEY", "")
+	blob, err := cfg.ToJSON()
+	assert.ErrorContains(t, err, "SYSTEM_AES_KEY")
+	assert.Empty(t, blob)
+	t.Setenv("SYSTEM_AES_KEY", testAESKey32)
+	blob, err = cfg.ToJSON()
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.NotContains(t, string(blob), "fixture-password")
+	ds := DataSource{Config: blob}
+	cfg2, err := ds.ParseConfig()
+	if assert.NoError(t, err) {
+		assert.Equal(t, cfg, cfg2)
+	}
+	cfg.Credentials["password"] = map[string]string{"value": "fixture-password"}
+	blob, err = cfg.ToJSON()
+	assert.Error(t, err)
+	assert.Empty(t, blob)
+	cfg.Credentials = map[string]any{"unexpected": "pilot", "password": "fixture-password"}
+	blob, err = cfg.ToJSON()
+	assert.ErrorContains(t, err, "invalid database connection credential")
+	assert.Empty(t, blob)
+}
+
+func TestDatabaseConnectionFieldsAreEncryptedAtRest(t *testing.T) {
+	withAESKey(t, testAESKey32)
+	cfg := &DataSourceConfig{
+		Type: ConnectorTypePostgresDatabase,
+		Credentials: map[string]interface{}{
+			"host": "172.21.84.172", "port": "5432", "database": "aimlink",
+			"username": "postgres_reader", "password": "fixture-password",
+		},
+	}
+	blob, err := cfg.ToJSON()
+	if !assert.NoError(t, err) {
+		return
+	}
+	for _, value := range []string{"172.21.84.172", "5432", "aimlink", "postgres_reader", "fixture-password"} {
+		assert.NotContains(t, string(blob), value)
+	}
+	parsed, err := (&DataSource{Config: blob}).ParseConfig()
+	if assert.NoError(t, err) {
+		assert.Equal(t, cfg, parsed)
+	}
+}
+
 func TestDataSourceConfig_ToJSON_EncryptsStringCredentials(t *testing.T) {
 	withAESKey(t, testAESKey32)
 	cfg := &DataSourceConfig{
@@ -115,6 +170,29 @@ func TestDataSource_ParseConfig_MissingKeyDegradesGracefully(t *testing.T) {
 	assert.Equal(t, []string{"repo-1"}, parsed.ResourceIDs, "non-credential config survives")
 	assert.False(t, parsed.HasCredentials() && parsed.Credentials["token"] != "",
 		"HasCredentials should not report a usable credential when decrypt failed")
+}
+
+func TestDatabaseDataSourceUnreadableCredentialsRemainRecoverable(t *testing.T) {
+	t.Setenv("SYSTEM_AES_KEY", testAESKey32)
+	cfg := &DataSourceConfig{Type: ConnectorTypePostgresDatabase, Credentials: map[string]interface{}{
+		"host": "db.example", "port": "5432", "database": "app", "username": "reader", "password": "fixture",
+	}, ResourceIDs: []string{"pgrow:public.orders"}}
+	blob, err := cfg.ToJSON()
+	assert.NoError(t, err)
+	ds := &DataSource{Type: ConnectorTypePostgresDatabase, Config: blob}
+	for _, key := range []string{"", strings.Repeat("x", 32)} {
+		t.Setenv("SYSTEM_AES_KEY", key)
+		_, err := ds.ParseConfigForUse()
+		assert.ErrorIs(t, err, ErrDatabaseCredentialsDecrypt)
+		parsed, err := ds.ParseConfig()
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"pgrow:public.orders"}, parsed.ResourceIDs)
+		assert.Empty(t, parsed.Credentials["password"])
+	}
+	t.Setenv("SYSTEM_AES_KEY", testAESKey32)
+	parsed, err := ds.ParseConfigForUse()
+	assert.NoError(t, err)
+	assert.Equal(t, "fixture", parsed.Credentials["password"])
 }
 
 func TestDataSourceConfig_HasConfiguredCredentials_RSS(t *testing.T) {

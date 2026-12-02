@@ -15,6 +15,8 @@ import (
 // ErrDataSourceSettingsConflict means the saved connector changed during a selection update.
 var ErrDataSourceSettingsConflict = errors.New("data source configuration changed; reload before retrying")
 
+var ErrDatabaseCredentialsDecrypt = errors.New("database credentials could not be decrypted; check SYSTEM_AES_KEY or replace the saved credentials")
+
 // Data source types and constants
 const (
 	// Connector types
@@ -45,7 +47,11 @@ const (
 	ConnectorTypeSeafile     = "seafile"
 	// ConnectorTypeRedmine is a self-hosted Redmine instance synced over its
 	// REST API (issues with journals + wiki pages). Auth is an API key.
-	ConnectorTypeRedmine = "redmine"
+	ConnectorTypeRedmine            = "redmine"
+	ConnectorTypePostgresDictionary = "postgres_dictionary"
+	ConnectorTypeMySQLDictionary    = "mysql_dictionary"
+	ConnectorTypePostgresDatabase   = "postgres_database"
+	ConnectorTypeMySQLDatabase      = "mysql_database"
 
 	// Sync modes
 	SyncModeIncremental = "incremental"
@@ -515,6 +521,14 @@ type DataSourceSyncPayload struct {
 	MaxItems int `json:"max_items,omitempty"`
 }
 
+func IsDatabaseDictionary(connectorType string) bool {
+	return connectorType == ConnectorTypePostgresDictionary || connectorType == ConnectorTypeMySQLDictionary
+}
+
+func IsDatabaseSource(connectorType string) bool {
+	return IsDatabaseDictionary(connectorType) || connectorType == ConnectorTypePostgresDatabase || connectorType == ConnectorTypeMySQLDatabase
+}
+
 // ToJSON converts a DataSourceConfig to the JSON blob stored in
 // DataSource.Config.
 //
@@ -533,6 +547,30 @@ func (d *DataSourceConfig) ToJSON() (JSON, error) {
 		return nil, nil
 	}
 	out := *d
+	if IsDatabaseSource(d.Type) && len(d.Credentials) > 0 {
+		key := utils.GetAESKey()
+		if key == nil {
+			return nil, errors.New("SYSTEM_AES_KEY is required for database connection credentials")
+		}
+		out.Credentials = make(map[string]interface{}, len(d.Credentials))
+		for k, value := range d.Credentials {
+			s, ok := value.(string)
+			switch k {
+			case "host", "port", "database", "username", "password", "ssl":
+			default:
+				return nil, errors.New("invalid database connection credential")
+			}
+			if !ok || s == "" || strings.HasPrefix(s, utils.EncPrefix) {
+				return nil, errors.New("invalid database connection credential")
+			}
+			enc, err := utils.EncryptAESGCM(s, key)
+			if err != nil {
+				return nil, errors.New("could not encrypt database connection credentials")
+			}
+			out.Credentials[k] = enc
+		}
+		return json.Marshal(&out)
+	}
 	if key := utils.GetAESKey(); key != nil && len(out.Credentials) > 0 {
 		encCreds := make(map[string]interface{}, len(out.Credentials))
 		for k, v := range out.Credentials {
@@ -580,14 +618,18 @@ func (r *SyncResult) ToJSON() (JSON, error) {
 // ParseConfig deserializes DataSource.Config and decrypts any encrypted
 // Credentials entries.
 //
-// DecryptStoredSecret transparently handles three cases per credential:
-//   - empty string: untouched
-//   - legacy plaintext (no enc:v1: prefix): returned as-is, so historical
-//     rows continue to work without a migration step
-//   - enc:v1: encrypted: decrypted with SYSTEM_AES_KEY; missing/rotated
-//     key surfaces as an error so we fail loudly rather than handing
-//     ciphertext to the upstream connector as the credential
+// Unreadable credentials are blanked so list and recovery screens remain usable.
 func (d *DataSource) ParseConfig() (*DataSourceConfig, error) {
+	return d.parseConfig(false)
+}
+
+// ParseConfigForUse rejects unreadable database credentials when connecting or
+// preserving them in an update, while leaving list and replacement paths usable.
+func (d *DataSource) ParseConfigForUse() (*DataSourceConfig, error) {
+	return d.parseConfig(IsDatabaseSource(d.Type))
+}
+
+func (d *DataSource) parseConfig(strict bool) (*DataSourceConfig, error) {
 	if len(d.Config) == 0 {
 		return nil, nil
 	}
@@ -603,6 +645,9 @@ func (d *DataSource) ParseConfig() (*DataSourceConfig, error) {
 		if plain, ok := utils.DecryptStoredSecretLenient(s); ok {
 			config.Credentials[k] = plain
 			continue
+		}
+		if strict {
+			return nil, ErrDatabaseCredentialsDecrypt
 		}
 		// Same rationale as the other Scan paths: don't fail the load —
 		// blank the field so the row stays visible. ParseConfig callers

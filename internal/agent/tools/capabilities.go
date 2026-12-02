@@ -88,8 +88,9 @@ var ToolCapabilityRequirements = map[string]ToolRequirement{
 	"wiki_update_issue":    {AllOf: []KBCapability{CapWiki}},
 
 	// ---- Data analysis (reads table summary/column chunks from RAG ingest) ----
-	"data_analysis": {AnyOf: []KBCapability{CapVector, CapKeyword}, ConsumesFiles: true},
-	"data_schema":   {AnyOf: []KBCapability{CapVector, CapKeyword}, ConsumesFiles: true},
+	"data_analysis":  {AnyOf: []KBCapability{CapVector, CapKeyword}, ConsumesFiles: true},
+	"data_schema":    {AnyOf: []KBCapability{CapVector, CapKeyword}, ConsumesFiles: true},
+	"query_database": {AnyOf: []KBCapability{CapVector, CapKeyword, CapWiki}},
 }
 
 // documentReaderRequirement: document readers work on stored chunks, which

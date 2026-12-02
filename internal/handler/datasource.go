@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -429,6 +430,10 @@ func (h *DataSourceHandler) ListAvailableResources(c *gin.Context) {
 
 	resources, err := h.service.ListAvailableResources(ctx, id, parentID)
 	if err != nil {
+		if errors.Is(err, types.ErrDatabaseCredentialsDecrypt) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(
 			http.StatusBadRequest,
 			gin.H{

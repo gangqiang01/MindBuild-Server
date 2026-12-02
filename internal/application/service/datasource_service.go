@@ -16,6 +16,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/datasource"
+	"github.com/Tencent/WeKnora/internal/datasource/connector/dbdictionary"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -90,11 +91,31 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 	}
 
 	// Validate configuration
-	if cfg, err := ds.ParseConfig(); err == nil && cfg != nil {
+	if types.IsDatabaseSource(ds.Type) {
+		if kb.Type == types.KnowledgeBaseTypeFAQ {
+			return nil, fmt.Errorf("database row and dictionary sources require a document or Wiki knowledge base")
+		}
+		if !ds.SyncDeletions || (types.IsDatabaseDictionary(ds.Type) && !kb.IsWikiEnabled()) {
+			return nil, fmt.Errorf("database source requires deletion sync; dictionaries also require Wiki")
+		}
+		var cfg types.DataSourceConfig
+		if err := json.Unmarshal(ds.Config, &cfg); err != nil {
+			return nil, datasource.ErrInvalidConfig
+		}
+		cfg.Type = ds.Type
+		blob, err := cfg.ToJSON()
+		if err != nil {
+			return nil, err
+		}
+		ds.Config = blob
+	} else if cfg, err := ds.ParseConfig(); err == nil && cfg != nil {
 		cfg.StripNonSecretCredentials(ds.Type)
 		if blob, err := cfg.ToJSON(); err == nil {
 			ds.Config = blob
 		}
+	}
+	if err := validateDatabaseSyncSchedule(ds); err != nil {
+		return nil, err
 	}
 	if err := s.validateDataSourceConfig(ctx, ds); err != nil {
 		return nil, err
@@ -189,6 +210,15 @@ func (s *DataSourceService) updateDataSource(
 	if ds.TenantID != existing.TenantID {
 		return nil, datasource.ErrDataSourceInvalid
 	}
+	databaseSource := types.IsDatabaseSource(existing.Type)
+	if databaseSource || types.IsDatabaseSource(ds.Type) {
+		if ds.Type != existing.Type || !ds.SyncDeletions {
+			return nil, fmt.Errorf("cannot change the database source connector type or disable deletion sync")
+		}
+		if len(ds.Config) == 0 && before == nil {
+			ds.Config = existing.Config
+		}
+	}
 	if err := datasource.ValidateSyncSchedule(ds.SyncSchedule); err != nil {
 		return nil, err
 	}
@@ -201,7 +231,10 @@ func (s *DataSourceService) updateDataSource(
 	var mergedCfg, existingParsedCfg *types.DataSourceConfig
 	if len(ds.Config) > 0 {
 		incomingCfg, parseIncErr := ds.ParseConfig()
-		existingCfg, parseExErr := existing.ParseConfig()
+		existingCfg, parseExErr := existing.ParseConfigForUse()
+		if errors.Is(parseExErr, types.ErrDatabaseCredentialsDecrypt) {
+			return nil, parseExErr
+		}
 		if parseIncErr == nil && parseExErr == nil && incomingCfg != nil {
 			if incomingCfg.HasCredentials() {
 				logger.Warnf(ctx,
@@ -215,11 +248,24 @@ func (s *DataSourceService) updateDataSource(
 				merged.Credentials = nil
 			}
 			merged.StripNonSecretCredentials(ds.Type)
+			if databaseSource {
+				merged.Type = ds.Type
+				if types.IsDatabaseDictionary(ds.Type) && len(merged.Settings) != 0 {
+					return nil, fmt.Errorf("database dictionary does not accept connector settings")
+				}
+			}
+			if err := validateDatabaseSyncSchedule(ds); err != nil {
+				return nil, err
+			}
 			if blob, err := merged.ToJSON(); err == nil {
 				ds.Config = blob
+			} else if databaseSource {
+				return nil, err
 			}
 			mergedCfg = &merged
 			existingParsedCfg = existingCfg
+		} else if databaseSource {
+			return nil, datasource.ErrInvalidConfig
 		}
 	}
 
@@ -289,6 +335,9 @@ func (s *DataSourceService) UpdateDataSourceCredentials(
 	}
 	if parsed == nil {
 		parsed = &types.DataSourceConfig{Type: existing.Type}
+	}
+	if types.IsDatabaseSource(existing.Type) {
+		parsed.Type = existing.Type
 	}
 	parsed.Credentials = credentials
 	parsed.StripNonSecretCredentials(existing.Type)
@@ -398,8 +447,11 @@ func (s *DataSourceService) ValidateConnection(ctx context.Context, dsID string)
 	}
 
 	// Parse configuration
-	config, err := ds.ParseConfig()
+	config, err := ds.ParseConfigForUse()
 	if err != nil {
+		if errors.Is(err, types.ErrDatabaseCredentialsDecrypt) {
+			return err
+		}
 		return datasource.ErrInvalidConfig
 	}
 
@@ -440,8 +492,11 @@ func (s *DataSourceService) ListAvailableResources(
 	}
 
 	// Parse configuration
-	config, err := ds.ParseConfig()
+	config, err := ds.ParseConfigForUse()
 	if err != nil {
+		if errors.Is(err, types.ErrDatabaseCredentialsDecrypt) {
+			return nil, err
+		}
 		return nil, datasource.ErrInvalidConfig
 	}
 
@@ -536,6 +591,15 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		ds.Status != types.DataSourceStatusError &&
 		ds.Status != types.DataSourceStatusPaused {
 		return nil, datasource.ErrDataSourceNotActive
+	}
+	if ds.Type == types.ConnectorTypePostgresDatabase || ds.Type == types.ConnectorTypeMySQLDatabase {
+		cfg, err := ds.ParseConfig()
+		if err != nil {
+			return nil, datasource.ErrInvalidConfig
+		}
+		if _, err := dbdictionary.DatabaseScope(cfg, false); err != nil {
+			return nil, err
+		}
 	}
 
 	// Create sync log
@@ -742,7 +806,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 	}
 
 	// Parse configuration
-	config, err := ds.ParseConfig()
+	config, err := ds.ParseConfigForUse()
 	if err != nil {
 		logger.Errorf(ctx, "failed to parse config: %v", err)
 		syncLog.Status = types.SyncLogStatusFailed
@@ -756,6 +820,17 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		_ = s.dsRepo.Update(ctx, ds)
 		return err
 	}
+	if ds.Type == types.ConnectorTypePostgresDatabase || ds.Type == types.ConnectorTypeMySQLDatabase {
+		if _, err := dbdictionary.DatabaseScope(config, false); errors.Is(err, dbdictionary.ErrCapabilityDisabled) {
+			syncLog.Status = types.SyncLogStatusCanceled
+			syncLog.FinishedAt = timePtr(time.Now().UTC())
+			syncLog.ErrorMessage = err.Error()
+			if err := s.syncLogRepo.Update(ctx, syncLog); err != nil {
+				return fmt.Errorf("cancel disabled database sync: %w", err)
+			}
+			return nil
+		}
+	}
 	// Streaming path: connectors that support it interleave fetch→ingest→
 	// checkpoint so a large sync bounds memory and resumes after a timeout
 	// instead of restarting (Tencent/WeKnora#2136). Others fall back below.
@@ -767,10 +842,11 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 	var items []types.FetchedItem
 	var nextCursor *types.SyncCursor
 	var fetchErr error
-
-	if payload.ForceFull || ds.SyncMode == types.SyncModeFull {
+	cursor, cursorErr := ds.ParseSyncCursor()
+	if cursorErr != nil && types.IsDatabaseSource(ds.Type) {
+		fetchErr = fmt.Errorf("invalid database sync cursor: %w", cursorErr)
+	} else if payload.ForceFull || ds.SyncMode == types.SyncModeFull {
 		if full, ok := connector.(datasource.FullSyncWithCursor); ok {
-			cursor, _ := ds.ParseSyncCursor()
 			items, nextCursor, fetchErr = full.FetchAllFromCursor(ctx, config, config.ResourceIDs, cursor)
 		} else {
 			items, fetchErr = connector.FetchAll(ctx, config, config.ResourceIDs)
@@ -778,7 +854,6 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 		logger.Infof(ctx, "full sync fetched %d items", len(items))
 	} else {
 		// Incremental sync
-		cursor, _ := ds.ParseSyncCursor()
 		items, nextCursor, fetchErr = connector.FetchIncremental(ctx, config, cursor)
 		logger.Infof(ctx, "incremental sync fetched %d items", len(items))
 	}
@@ -841,12 +916,52 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 	// Auto-tag: find or create a tag for this data source so synced items are easily identifiable
 	autoTagIDs := s.resolveAutoTagIDs(ctx, ds)
 
+	if types.IsDatabaseSource(ds.Type) && nextCursor != nil && len(items) != 0 {
+		// Record pending IDs before writing any document so a subsequent run
+		// can retry or retract incomplete imports after a crash.
+		var pending *types.SyncCursor
+		var err error
+		if types.IsDatabaseDictionary(ds.Type) {
+			pending = &types.SyncCursor{ConnectorCursor: map[string]interface{}{}}
+			for id, hash := range nextCursor.ConnectorCursor {
+				pending.ConnectorCursor[id] = hash
+			}
+			for _, item := range items {
+				pending.ConnectorCursor[item.ExternalID] = ""
+			}
+		} else {
+			pending, err = dbdictionary.PendingRowsCursor(cursor, items)
+		}
+		if err != nil {
+			resultJSON, _ := result.ToJSON()
+			s.updateSyncRunResult(ctx, ds, syncLog, result, resultJSON, types.SyncLogStatusFailed, err.Error(), wasPaused)
+			return err
+		}
+		cursorJSON, err := pending.ToJSON()
+		if err != nil {
+			resultJSON, _ := result.ToJSON()
+			s.updateSyncRunResult(ctx, ds, syncLog, result, resultJSON, types.SyncLogStatusFailed, err.Error(), wasPaused)
+			return fmt.Errorf("encode pending database source sync: %w", err)
+		}
+		ds.LastSyncCursor = cursorJSON
+		if err := s.dsRepo.UpdateSyncState(ctx, ds); err != nil {
+			resultJSON, _ := result.ToJSON()
+			s.updateSyncRunResult(ctx, ds, syncLog, result, resultJSON, types.SyncLogStatusFailed, err.Error(), wasPaused)
+			return fmt.Errorf("save pending database source sync: %w", err)
+		}
+	}
+
 	for _, item := range items {
 		item := item
 		s.applyFetchedItem(withKBActivitySuppressed(ctx), ds, &item, autoTagIDs, result)
 	}
 
 	resultJSON, _ := result.ToJSON()
+	if types.IsDatabaseSource(ds.Type) && result.Failed > 0 {
+		err := fmt.Errorf("database source import failed; %d item(s) require retry", result.Failed)
+		s.updateSyncRunResult(ctx, ds, syncLog, result, resultJSON, types.SyncLogStatusFailed, err.Error(), wasPaused)
+		return err
+	}
 	if err := allFetchedItemsFailedError(result); err != nil {
 		logger.Errorf(ctx, "data source sync failed while processing fetched items: %v", err)
 		s.updateSyncRunResult(ctx, ds, syncLog, result, resultJSON, types.SyncLogStatusFailed, err.Error(), wasPaused)
@@ -1410,14 +1525,35 @@ func (s *DataSourceService) ValidateCredentials(ctx context.Context, connectorTy
 
 // Helper functions
 
+func validateDatabaseSyncSchedule(ds *types.DataSource) error {
+	if ds.Type != types.ConnectorTypePostgresDatabase && ds.Type != types.ConnectorTypeMySQLDatabase {
+		return nil
+	}
+	cfg, err := ds.ParseConfig()
+	if err != nil {
+		return datasource.ErrInvalidConfig
+	}
+	_, err = dbdictionary.DatabaseScope(cfg, false)
+	if errors.Is(err, dbdictionary.ErrCapabilityDisabled) {
+		if ds.SyncSchedule != "" {
+			return errors.New("database sync schedule must be empty when sync is disabled")
+		}
+		return nil
+	}
+	return err
+}
+
 func (s *DataSourceService) validateDataSourceConfig(ctx context.Context, ds *types.DataSource) error {
 	connector, err := s.connectorRegistry.Get(ds.Type)
 	if err != nil {
 		return err
 	}
 
-	config, err := ds.ParseConfig()
+	config, err := ds.ParseConfigForUse()
 	if err != nil {
+		if errors.Is(err, types.ErrDatabaseCredentialsDecrypt) {
+			return err
+		}
 		return datasource.ErrInvalidConfig
 	}
 
@@ -1472,14 +1608,23 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 		// other during updates.
 		existing, err := repo.FindByDataSourceExternalID(ctx, ds.TenantID, ds.KnowledgeBaseID, ds.ID, item.ExternalID)
 		if err != nil {
+			if types.IsDatabaseSource(ds.Type) {
+				return false, fmt.Errorf("look up existing dictionary document: %w", err)
+			}
 			logger.Warnf(ctx, "failed to check existing knowledge for external_id=%s: %v", item.ExternalID, err)
 			// Non-fatal: proceed with creation (may produce duplicate)
 		} else if existing != nil {
 			logger.Infof(ctx, "found existing knowledge %s for external_id=%s, deleting for update", existing.ID, item.ExternalID)
 			if err := s.knowledgeService.DeleteKnowledge(ctx, existing.ID); err != nil {
+				if types.IsDatabaseSource(ds.Type) {
+					return false, fmt.Errorf("remove existing dictionary document: %w", err)
+				}
 				logger.Warnf(ctx, "failed to delete existing knowledge %s: %v", existing.ID, err)
 			} else {
 				if herr := repo.HardDeleteKnowledge(ctx, ds.TenantID, existing.ID); herr != nil {
+					if types.IsDatabaseSource(ds.Type) {
+						return false, fmt.Errorf("purge existing dictionary document: %w", herr)
+					}
 					logger.Warnf(ctx, "failed to hard-delete replaced knowledge %s: %v", existing.ID, herr)
 				}
 				isUpdate = true

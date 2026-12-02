@@ -158,6 +158,264 @@ GET    /api/v1/datasource/logs/:log_id      # Get specific log
 GET    /api/v1/datasource/types             # Available connectors
 ```
 
+## PostgreSQL and MySQL data dictionary Wiki
+
+`postgres_dictionary` and `mysql_dictionary` import catalog metadata only; they do not read business rows,
+file/image fields, comments, or defaults, and do not accept arbitrary SQL. Use a dedicated Wiki-enabled
+knowledge base and keep deletion sync enabled. Wiki generation runs asynchronously
+after document import.
+
+### Connection gate: the workspace SSRF allowlist only
+
+There is no separate deployment policy file or environment variable for database
+targets. The only egress control is the workspace `ssrf.whitelist` system setting
+maintained under **Admin → Settings → Security** (the same allowlist used by the
+HTTP SSRF machinery). For database connections, the SSRF allowlist matches only
+the target's private IP. The port and database name are validated as connection
+fields, but are not entries in the shared host/CIDR allowlist. The connector type
+selects the database driver; the username and password are used for database login.
+
+1. The `host` supplied in the data-source form must be a literal private IP
+   (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, loopback/link-local are not
+   accepted). DNS names and public addresses are rejected before any dial.
+2. That host must match an `ssrf.whitelist` entry — an exact IP or a CIDR range.
+   Whitelist changes take effect immediately; the `SSRF_WHITELIST_EXTRA`
+   environment variable remains deployment-managed and is merged in as before.
+3. The dialer is pinned to the approved `host:port`; driver-level redirects cannot
+   escape the allowlist.
+
+No other network-side restrictions exist: there is no tenant-scoped endpoint
+registry, no table/column/relationship pre-approval, no TLS name pinning, and no
+database-account/grant requirement. Table and column availability is discovered
+live from the database catalog (only objects the account can `SELECT`), bounded to
+500 tables and 200 columns per table. PostgreSQL system schemas (`pg_*`,
+`information_schema`) and MySQL system databases (`mysql`, `sys`,
+`information_schema`, `performance_schema`) are never exposed.
+
+### Creating a source
+
+With `SYSTEM_AES_KEY` configured, use `POST /api/v1/datasource` as a workspace
+admin. Set `type` to `postgres_dictionary`, `mysql_dictionary`,
+`postgres_database`, or `mysql_database`, and `config.credentials` to:
+
+```json
+{"host":"172.21.73.210","port":"5432","database":"mindBuilder",
+ "username":"postgres","password":"<database-password>","ssl":"false"}
+```
+
+`ssl` is an optional `"true"`/`"false"` string driven by the UI SSL checkbox:
+
+- `"false"` (default): plaintext connection.
+- `"true"`: TLS is required. Traffic is encrypted with TLS 1.2+; because internal
+  deployments commonly use self-signed certificates, the certificate chain and
+  server name are not verified (equivalent to libpq `sslmode=require` /
+  MySQL `skip-verify`).
+
+The entered connection fields are encrypted at rest. Use
+`GET /api/v1/datasource/{id}/resources` to list the tables discovered live, and
+`PATCH /api/v1/datasource/{id}/sync-settings` with
+`{"resource_ids":["pgdict:ai.tickets","pgdict:ai.products"]}` to select tables
+(MySQL uses IDs such as `mysqldict:support.tickets`). An empty selection imports
+nothing. No JOIN or foreign-key discovery is performed, so generated documents
+contain no relationship section.
+
+To retract a table, clear its selection and run a sync while the endpoint is still
+reachable, then verify the generated Wiki pages were removed. If the source is
+already unreachable, explicitly purge its imported knowledge or retire the
+dedicated knowledge base: deleting the data source alone is not a purge.
+
+## Business-row knowledge and read-only queries
+
+`postgres_database` and `mysql_database` reuse the same SSRF gate, credential
+encryption, scheduling, sync logs, and tenant boundaries. Create these in a
+document/Wiki knowledge base, not an FAQ knowledge base. Business-row copies
+inherit the target knowledge base's access policy, not the asking user's database
+role. Only sync data appropriate for **every** reader of that knowledge base.
+Binary/unsupported column types fail before row reads; inline image/file download
+is not supported, and credential-like column names are rejected by a sensitive-name
+denylist. The same denylist applies to read-only queries, including wildcard
+expansion. This name-based safeguard cannot identify every sensitive field and
+does not replace database permissions or an explicit data review.
+Validation checks only columns referenced by the mapping, including the primary
+key, update and deletion fields, templates, metadata and selected fields.
+Unselected unsupported columns do not block synchronization.
+
+Database connection fields are encrypted with the server process's
+`SYSTEM_AES_KEY`, which must be the same 32-byte value used to save them.
+If the key is missing, changed, or the ciphertext is damaged, resource listing
+and configuration updates fail without overwriting the stored credentials.
+Restore the original key on every server instance and restart them. If it cannot
+be recovered, configure a stable key and explicitly replace the connection
+credentials. Do not copy keys or credentials into logs or support requests.
+
+In the UI, select sync tables and fields, choose a single-column primary key,
+and optionally describe each selected field's business meaning. The UI generates
+the document templates and stores the selections in `selected_columns` and
+`column_descriptions`; existing custom templates remain editable. An explicit
+confirmation switches a legacy mapping to field selection, replacing its title,
+body, and metadata configuration after the changes are saved. Descriptions
+for selected, non-sensitive columns are also provided in the live query schema
+for tables authorized for querying. Query-only tables currently have no field
+description editor.
+
+Selected fields can optionally define `column_enums`, mapping each raw database
+value to a business meaning, for example
+`"column_enums":{"status":[{"value":"0","label":"Failed"},{"value":"1","label":"In progress"}]}`.
+The synced body shows both the raw value and its matching label; unmatched and
+NULL values are unchanged. Authorized query schemas expose these mappings so
+agents can interpret values; SQL results themselves remain unmodified. An enum
+change takes effect in copies on the next successful reconciliation or full sync.
+
+Automatic sensitive-name detection is not a manual sensitivity classification
+system. Administrators cannot yet add or override sensitive labels, and changing
+field selection does not guarantee immediate removal of old copies or stop a
+running sync. Do not select sensitive data or rely on this UI to purge it.
+
+The API also accepts explicit `config.settings.mappings`, for example:
+
+```json
+{
+  "mappings": [{
+    "resource_id": "pgrow:ai.tickets",
+    "primary_key": "id",
+    "updated_at": "updated_at",
+    "deleted_column": "is_deleted",
+    "title_template": "Ticket {{.id}}",
+    "body_template": "# {{.title}}\n\n{{.resolution}}",
+    "metadata_columns": ["product_id"]
+  }]
+}
+```
+
+For row sources, `settings.query_enabled` and `settings.sync_enabled` independently
+enable live queries and knowledge synchronization. At least one must remain
+enabled. `settings.query_resource_ids` and `settings.sync_resource_ids` are
+independent subsets of `config.resource_ids`; an explicitly empty list grants no
+tables. Omitting these settings preserves the legacy behavior: both capabilities
+use all selected tables. Mappings are required only for sync tables. A source
+with synchronization disabled must have an empty `sync_schedule`; manual sync
+is also rejected. Disabling sync does not purge previously imported documents.
+An already running sync may still complete after synchronization is disabled.
+Removing a sync table retracts its copies on the next successful sync.
+
+MySQL resource IDs start with `mysqlrow:` and include the selected database as the
+schema portion. Templates use direct `{{.column}}` interpolation, not SQL; template
+functions, pipelines and control flow are rejected. Referenced columns must exist
+in the live catalog (verified before any business-row SELECT); `updated_at` is
+optional, and without it each run scans and hashes all rows. Deletion sync is
+mandatory; removing a source is not equivalent to deleting copies.
+
+Row documents render `DATE` as `YYYY-MM-DD`; timezone-less `TIMESTAMP` and
+MySQL `DATETIME` retain their wall-clock value without a timezone suffix.
+PostgreSQL `timestamptz` and MySQL `TIMESTAMP` render in UTC. MySQL row sync
+sets its read-only session timezone to UTC before reading, so server timezone
+settings do not shift timestamps. `TIME` values retain the database value, and
+NULL remains empty. MySQL zero dates cannot be represented reliably by the
+driver and cause a sync error rather than being displayed as year 1.
+The next successful sync after this rendering update performs a full
+reconciliation to update changed documents. The optional update watermark still
+requires a non-null timestamp that changes whenever the row changes; a
+registration date or a `DATE` column should not be used as that watermark.
+
+The UI previews mapped Markdown through `POST /api/v1/datasource/{id}/preview`
+using transient `resource_ids` and `settings`, without saving settings or importing
+documents. Previews require contributor-or-higher membership and durable audit
+storage. Preview output is text, never executable HTML.
+
+### Read-only guarantee
+
+The knowledge connection can only read data. Write protection is enforced in two
+layers, independently of the database account's grants (so a privileged account
+such as `postgres`/`root` is accepted):
+
+1. **Connection/transaction layer**: PostgreSQL sessions set
+   `default_transaction_read_only=on`, and every MySQL/PostgreSQL business
+   connection runs inside a driver-level read-only transaction. Any `INSERT`,
+   `UPDATE`, `DELETE`, DDL or other write statement is rejected by the server.
+2. **SQL parser layer**: the ad-hoc query console and Agent tool only accept the
+   supported `SELECT` subset. Write statements, stored procedures, variables,
+   `INTO OUTFILE` and other non-query forms are rejected before reaching the
+   database. Unknown syntax/functions are rejected, not passed through.
+
+Every query rechecks active workspace membership and knowledge-base access. API
+keys, IM identities, and MCP endpoint identities are not web users and are denied.
+`POST /api/v1/datasource/{id}/query` accepts `{"sql":"...","question":"..."}`; an
+empty SQL returns the selected live schema. Executions require durable audit
+storage and a nonempty business question. The executed SQL and row count are
+audited in a separate `database_source` scope; result contents are not. Views are
+treated as trusted administrator-authored objects; the engine does not rewrite or
+certify view definitions, stored functions, or underlying row-security semantics,
+and a view's backing tables do not become queryable unless separately selected.
+
+Query results are bounded to 100 rows, 32 columns, 4 KiB per cell, and 64 KiB total;
+the outer request times out after 10 seconds, with stricter driver/statement limits.
+The mapped-row preview returns at most 20 documents without advancing the cursor.
+These limits do not replace EXPLAIN cost/scan budgets or DBA-side resource controls.
+
+The Agent tool is `query_database`, distinct from the existing internal-application
+`database_query` tool. Omit the source ID to discover accessible sources within the
+Agent's knowledge scope, request schema first, then submit SELECT with the user's
+question/metric definition. The tool permits at most three SQL attempts per run
+(initial plus two corrections); the ReAct model performs corrections rather than
+a separate automatic repair service. Answers must include actual SQL, metric
+definition, and truncation warnings. The UI also provides a read-only SQL console.
+
+In the UI, enter a business question and press **Enter** (or **Generate SQL**);
+**Shift+Enter** inserts a newline. Configure the knowledge base's summary model
+first. This must be an active `KnowledgeQA` (chat/completion) model, not the
+embedding model used to vectorize documents. The saved model type is checked
+before initializing a chat client. If a chat model was registered with an
+embedding-only upstream name, correct that model's name/endpoint in model
+management as well; changing its local type does not add upstream capabilities.
+`POST /api/v1/datasource/{id}/generate-sql` accepts `{"question":"..."}`
+and returns `{"data":{"sql":"..."}}`. It supplies only the selected live catalog,
+business field descriptions, enum meanings and the question to that model, never
+connection credentials or business rows. Restricted sensitive column names are
+excluded. Drafts are checked by the same SELECT parser and live table-scope gate,
+without running the generated statement or EXPLAIN. Generation has a 90-second
+timeout and requires an active source, query capability, web-user authorization
+and durable request/completion audit records.
+
+Review or edit the SQL, then select **Confirm and execute** to call the existing
+query endpoint. Generation never automatically executes a business query. A
+changed question, source or closed dialog discards pending responses and stale
+drafts/results. Execution still revalidates the SQL, live catalog, read-only
+transaction and query budgets; a generated draft is not an approval or a bypass.
+
+Query schema discovery reports `columns` and `column_types` using the same
+catalog type/generated-column rules as execution. Binary fields (such as
+PostgreSQL `bytea` and MySQL BLOB), arrays, JSON, custom/unsupported types and
+generated columns are not supplied to the SQL generator. `SELECT *` expands
+only the supported, readable, non-sensitive columns; explicitly referencing an
+excluded field is rejected, not silently removed from the submitted query.
+This query-specific filtering does not change the sync field picker or mappings.
+
+Operational limits are intentionally conservative: row sync is bounded to 10,000
+active rows and 20,000 pending identities per source; failures retry by rescanning,
+not by persisting source read positions. This is not a million-row streaming/CDC
+implementation. Arbitrary custom sync SQL, native FAQ mapping, editable business
+dictionary/few-shot management, approval-based high-risk query execution, CDC,
+additional database engines and multi-database queries are not enabled. Expensive
+queries are rejected rather than approved through an interactive bypass. A 100-row
+import trial and user-configurable sharded sync are not implemented. Validate
+capacity and database-specific behavior in an isolated staging environment before
+deployment.
+
+The connector unit suite runs without live database configuration. Optional
+integration tests create their own disposable TLS PostgreSQL 14 cluster and
+MariaDB 10.11 container; they require local PostgreSQL 14 binaries and Docker with
+the MariaDB image available:
+
+```bash
+WEKNORA_TEST_ROWS_PG14=1 WEKNORA_TEST_MARIADB=1 \
+  go test -count=1 ./internal/datasource/connector/dbdictionary
+```
+
+These fixtures cover mapped rows, previews, granted AI views, read-only
+transaction enforcement, incremental/deletion behavior and guarded SQL. MariaDB
+protocol compatibility tests are not a substitute for testing the deployment's
+native MySQL version.
+
 ## Implementation Guide
 
 ### Adding a New Connector

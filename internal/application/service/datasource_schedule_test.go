@@ -5,9 +5,39 @@ import (
 	"testing"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
+	"github.com/Tencent/WeKnora/internal/datasource/connector/dbdictionary"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDatabaseUpdateAndResourceListingPreserveUnreadableCredentials(t *testing.T) {
+	f := newSQLiteDataSourceDeleteFixture(t)
+	t.Setenv("SYSTEM_AES_KEY", "0123456789abcdef0123456789abcdef")
+	cfg := &types.DataSourceConfig{Type: types.ConnectorTypePostgresDatabase,
+		Credentials: map[string]interface{}{"host": "db.example", "port": "5432", "database": "app", "username": "reader", "password": "fixture"},
+	}
+	blob, err := cfg.ToJSON()
+	require.NoError(t, err)
+	f.ds.Type = types.ConnectorTypePostgresDatabase
+	f.ds.Config = blob
+	f.ds.SyncDeletions = true
+	require.NoError(t, f.dsRepo.Update(context.Background(), f.ds))
+	registry := datasource.NewConnectorRegistry()
+	require.NoError(t, registry.Register(dbdictionary.NewPostgresDatabaseConnector()))
+	svc := &DataSourceService{dsRepo: f.dsRepo, scheduler: f.scheduler, connectorRegistry: registry}
+	t.Setenv("SYSTEM_AES_KEY", "abcdef0123456789abcdef0123456789")
+
+	_, err = svc.ListAvailableResources(context.Background(), f.ds.ID, "")
+	require.ErrorIs(t, err, types.ErrDatabaseCredentialsDecrypt)
+	updated := *f.ds
+	updated.Name = "changed"
+	_, err = svc.UpdateDataSource(context.Background(), &updated)
+	require.ErrorIs(t, err, types.ErrDatabaseCredentialsDecrypt)
+	saved, err := svc.GetDataSource(context.Background(), f.ds.ID)
+	require.NoError(t, err)
+	require.JSONEq(t, string(blob), string(saved.Config))
+	require.Equal(t, f.ds.Name, saved.Name)
+}
 
 func TestDataSourceResumeRejectsInvalidSchedule(t *testing.T) {
 	f := newSQLiteDataSourceDeleteFixture(t)

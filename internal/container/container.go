@@ -63,6 +63,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/database"
 	"github.com/Tencent/WeKnora/internal/datasource"
 	confluenceConnector "github.com/Tencent/WeKnora/internal/datasource/connector/confluence"
+	"github.com/Tencent/WeKnora/internal/datasource/connector/dbdictionary"
 	dingtalkConnector "github.com/Tencent/WeKnora/internal/datasource/connector/dingtalk"
 	"github.com/Tencent/WeKnora/internal/datasource/connector/feishu/core"
 	"github.com/Tencent/WeKnora/internal/datasource/connector/feishu/drive"
@@ -268,6 +269,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewAuditLogService))
 	must(container.Provide(service.NewAuditLogRetentionRunner))
 	must(container.Provide(service.NewKnowledgeBaseService))
+	must(container.Provide(initConnectorRegistry))
+	must(container.Provide(service.NewDatabaseAccess))
 	must(container.Provide(service.NewGraphSearchService))
 	must(container.Provide(service.NewOrganizationService))
 	must(
@@ -551,7 +554,6 @@ func BuildContainer(container *dig.Container) *dig.Container {
 
 	// Data source sync framework
 	logger.Debugf(ctx, "[Container] Registering data source sync framework...")
-	must(container.Provide(initConnectorRegistry))
 	must(container.Provide(datasource.NewScheduler))
 	must(container.Provide(service.NewDataSourceService))
 	must(container.Invoke(startDataSourceScheduler))
@@ -780,6 +782,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 
 	// Data source handler
 	must(container.Provide(handler.NewDataSourceHandler))
+	must(container.Provide(handler.NewDatabaseAccessHandler))
 	// Wiki page handler
 	must(container.Provide(handler.NewWikiPageHandler))
 	// IM integration
@@ -2118,6 +2121,18 @@ func initConnectorRegistry() (*datasource.ConnectorRegistry, error) {
 	}
 	if err := registry.Register(redmineConnector.NewConnector()); err != nil {
 		errs = errors.Join(errs, fmt.Errorf("register redmine connector: %w", err))
+	}
+	if err := registry.Register(dbdictionary.NewPostgresConnector()); err != nil {
+		errs = errors.Join(errs, fmt.Errorf("register PostgreSQL dictionary connector: %w", err))
+	}
+	if err := registry.Register(dbdictionary.NewMySQLConnector()); err != nil {
+		errs = errors.Join(errs, fmt.Errorf("register MySQL dictionary connector: %w", err))
+	}
+	if err := registry.Register(dbdictionary.NewPostgresDatabaseConnector()); err != nil {
+		errs = errors.Join(errs, fmt.Errorf("register PostgreSQL database connector: %w", err))
+	}
+	if err := registry.Register(dbdictionary.NewMySQLDatabaseConnector()); err != nil {
+		errs = errors.Join(errs, fmt.Errorf("register MySQL database connector: %w", err))
 	}
 
 	// Future connectors will be registered here:

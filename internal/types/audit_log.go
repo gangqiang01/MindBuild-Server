@@ -11,6 +11,7 @@ import (
 type AuditAction string
 
 const (
+	AuditActionDatabaseQuery AuditAction = "database.query"
 	// AuditActionMemberAdded fires when a tenant Owner / Admin adds a
 	// new tenant_members row. The actor is the inviter; the target is
 	// the invited user.
