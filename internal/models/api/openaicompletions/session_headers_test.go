@@ -50,6 +50,8 @@ func TestConversationHeadersAcrossTurnsAndToolResults(t *testing.T) {
 			opts := &api.Options{PromptCacheKey: "shared-cache-prefix"}
 			messages := []api.Message{{Role: "user", Content: "First turn"}}
 			ctx := types.WithSessionID(context.Background(), "business-session")
+			ctx = context.WithValue(ctx, types.UserIDContextKey, "user-a")
+			ctx = context.WithValue(ctx, types.UserContextKey, &types.User{ID: "user-a", Email: "alice@example.test"})
 			_, err := client.Chat(ctx, messages, opts)
 			require.NoError(t, err)
 
@@ -59,6 +61,8 @@ func TestConversationHeadersAcrossTurnsAndToolResults(t *testing.T) {
 			)
 			// A new HTTP request context still carries the same business session.
 			ctx = types.WithSessionID(context.Background(), "business-session")
+			ctx = context.WithValue(ctx, types.UserIDContextKey, "user-a")
+			ctx = context.WithValue(ctx, types.UserContextKey, &types.User{ID: "user-a", Email: "alice@example.test"})
 			stream, err := client.ChatStream(ctx, messages, opts)
 			require.NoError(t, err)
 			var streamedContent string
@@ -79,6 +83,7 @@ func TestConversationHeadersAcrossTurnsAndToolResults(t *testing.T) {
 			for i, h := range headers {
 				assert.Equal(t, "business-session", h.Get("X-Conversation-ID"))
 				assert.Equal(t, "WeKnora", h.Get("User-Agent"))
+				assert.Equal(t, "alice@example.test", h.Get("x-litellm-end-user-id"))
 				if cacheKeyEnabled {
 					assert.Equal(t, "business-session", h.Get("x-session-affinity"))
 					assert.Equal(t, "shared-cache-prefix", requests[i]["prompt_cache_key"])

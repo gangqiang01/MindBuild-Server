@@ -55,9 +55,13 @@ func (p *PluginChatCompletionStream) ActivationEvents() []types.EventType {
 func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 	eventType types.EventType, chatManage *types.ChatManage, next func() *PluginError,
 ) *PluginError {
+	logContent := chatManage.UserContent
+	if chatManage.DatabaseQuery != nil {
+		logContent = "[live database query result withheld from pipeline logs]"
+	}
 	pipelineInfo(ctx, "Stream", "input", map[string]interface{}{
 		"session_id":     chatManage.SessionID,
-		"user_question":  chatManage.UserContent,
+		"user_question":  logContent,
 		"history_rounds": len(chatManage.History),
 		"chat_model":     chatManage.ChatModelID,
 	})
@@ -78,8 +82,11 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 		"message_count": len(chatMessages),
 		"system_prompt": chatMessages[0].Content,
 	})
+	if chatManage.DatabaseQuery == nil {
+		logContent = chatMessages[len(chatMessages)-1].Content
+	}
 	pipelineInfo(ctx, "Stream", "user_message", map[string]interface{}{
-		"content": chatMessages[len(chatMessages)-1].Content,
+		"content": logContent,
 	})
 	// EventBus is required for event-driven streaming
 	if chatManage.EventBus == nil {
@@ -131,6 +138,12 @@ func (p *PluginChatCompletionStream) OnEvent(ctx context.Context,
 		thinkingOpen := false
 		answerCompleted := false
 		answerProduced := false
+		if chatManage.DatabaseQuery != nil {
+			_ = eventBus.Emit(ctx, types.Event{
+				ID: answerID, Type: types.EventType(event.EventAgentFinalAnswer), SessionID: chatManage.SessionID,
+				Data: event.AgentFinalAnswerData{Content: "```sql\n" + chatManage.DatabaseQuery.SQL + "\n```\n\n"},
+			})
+		}
 
 		closeThinking := func() {
 			if !thinkingOpen {

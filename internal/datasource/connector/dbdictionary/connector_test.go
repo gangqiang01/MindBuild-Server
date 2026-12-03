@@ -113,6 +113,29 @@ func TestQuerySchemaUsesIndependentScope(t *testing.T) {
 	_, err = connector.QuerySchema(context.Background(), cfg)
 	require.Error(t, err)
 
+	cfg.Settings["mappings"] = []RowMapping{{
+		ResourceID: "pgrow:public.orders", SelectedColumns: []string{"title"},
+		ColumnDescriptions: map[string]string{"title": "Old sync title"},
+		ColumnEnums:        map[string][]ColumnEnum{"title": {{Value: "0", Label: "Old meaning"}}},
+	}}
+	cfg.Settings["query_mappings"] = []QueryMapping{{
+		ResourceID: "pgrow:public.orders", Description: "Customer orders",
+		ColumnDescriptions: map[string]string{"title": "Query title", "missing": "Absent", "address": "Binary"},
+		ColumnEnums:        map[string][]ColumnEnum{"title": {{Value: "0", Label: "New meaning"}}},
+	}, {
+		ResourceID: "pgrow:public.docs", Description: "Not query selected",
+	}}
+	resources, err = connector.QuerySchema(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Len(t, resources, 1)
+	require.Equal(t, "Customer orders", resources[0].Metadata["description"])
+	require.Equal(t, map[string]string{"title": "Query title"}, resources[0].Metadata["column_descriptions"])
+	require.Equal(t, map[string][]ColumnEnum{"title": {{Value: "0", Label: "New meaning"}}}, resources[0].Metadata["column_enums"])
+	delete(cfg.Settings, "mappings")
+	resources, err = connector.QuerySchema(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"title": "Query title"}, resources[0].Metadata["column_descriptions"])
+
 	cfg.Settings["sync_enabled"] = true
 	cfg.Settings["query_enabled"] = false
 	previousOpens := opens

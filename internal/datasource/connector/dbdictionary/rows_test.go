@@ -110,6 +110,7 @@ func TestDatabaseCapabilityScopes(t *testing.T) {
 		ResourceIDs: []string{"pgrow:public.orders", "pgrow:public.docs"},
 		Settings:    map[string]any{},
 	}
+
 	query, err := DatabaseScope(cfg, true)
 	if err != nil || len(query) != 2 {
 		t.Fatalf("legacy query scope: %v, %v", query, err)
@@ -146,6 +147,51 @@ func TestDatabaseCapabilityScopes(t *testing.T) {
 	cfg.Settings["sync_enabled"] = false
 	if _, err := DatabaseScope(cfg, false); err == nil {
 		t.Fatal("accepted both capabilities disabled")
+	}
+}
+
+func TestQueryOnlySemanticsValidation(t *testing.T) {
+	mapping := QueryMapping{
+		ResourceID: "pgrow:public.orders", Description: "Customer orders",
+		ColumnDescriptions: map[string]string{"status": "Order status"},
+		ColumnEnums:        map[string][]ColumnEnum{"status": {{Value: "0", Label: "Failed"}, {Value: "2", Label: "Successful"}}},
+	}
+	cfg := &types.DataSourceConfig{Settings: map[string]any{
+		"sync_enabled": false, "query_mappings": []QueryMapping{mapping},
+	}}
+	settings, err := parseRowSettings(cfg)
+	if err != nil || len(settings.QueryMappings) != 1 || len(settings.Mappings) != 0 {
+		t.Fatalf("query-only semantics without sync templates: %+v, %v", settings, err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*QueryMapping)
+	}{
+		{"missing resource", func(m *QueryMapping) { m.ResourceID = "" }},
+		{"oversized table description", func(m *QueryMapping) { m.Description = strings.Repeat("x", 1025) }},
+		{"table template", func(m *QueryMapping) { m.Description = "{{password}}" }},
+		{"oversized column description", func(m *QueryMapping) { m.ColumnDescriptions = map[string]string{"status": strings.Repeat("x", 1025)} }},
+		{"invalid identifier", func(m *QueryMapping) { m.ColumnDescriptions = map[string]string{"status; DROP TABLE orders": "Status"} }},
+		{"sensitive field", func(m *QueryMapping) { m.ColumnDescriptions = map[string]string{"password": "Secret"} }},
+		{"duplicate enum", func(m *QueryMapping) {
+			m.ColumnEnums = map[string][]ColumnEnum{"status": {{Value: "0", Label: "Failed"}, {Value: "0", Label: "Other"}}}
+		}},
+		{"sensitive enum", func(m *QueryMapping) {
+			m.ColumnEnums = map[string][]ColumnEnum{"password": {{Value: "0", Label: "Secret"}}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := mapping
+			tc.edit(&invalid)
+			cfg.Settings["query_mappings"] = []QueryMapping{invalid}
+			if _, err := parseRowSettings(cfg); err == nil {
+				t.Fatal("accepted invalid query semantics")
+			}
+		})
+	}
+	cfg.Settings["query_mappings"] = []QueryMapping{mapping, mapping}
+	if _, err := parseRowSettings(cfg); err == nil {
+		t.Fatal("accepted duplicate query table semantics")
 	}
 }
 

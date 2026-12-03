@@ -255,8 +255,11 @@ the document templates and stores the selections in `selected_columns` and
 confirmation switches a legacy mapping to field selection, replacing its title,
 body, and metadata configuration after the changes are saved. Descriptions
 for selected, non-sensitive columns are also provided in the live query schema
-for tables authorized for querying. Query-only tables currently have no field
-description editor.
+for tables authorized for querying. Query-only tables (sync disabled) have
+their own field-semantics editor: a table description plus per-column
+descriptions and `column_enums`, stored under `config.settings.query_mappings`
+and exposed in the live query schema so the model generating read-only SQL can
+interpret business meanings and code values.
 
 Selected fields can optionally define `column_enums`, mapping each raw database
 value to a business meaning, for example
@@ -297,6 +300,31 @@ with synchronization disabled must have an empty `sync_schedule`; manual sync
 is also rejected. Disabling sync does not purge previously imported documents.
 An already running sync may still complete after synchronization is disabled.
 Removing a sync table retracts its copies on the next successful sync.
+
+Query-only row sources can configure business semantics without sync keys or
+document templates. The editor's **Text2SQL business semantics** section saves
+table purposes, field descriptions and raw-value enum meanings independently:
+
+```json
+{
+  "query_enabled": true,
+  "sync_enabled": false,
+  "query_resource_ids": ["pgrow:ai.tickets"],
+  "query_mappings": [{
+    "resource_id": "pgrow:ai.tickets",
+    "description": "Customer support tickets",
+    "column_descriptions": {"status": "Ticket processing status"},
+    "column_enums": {
+      "status": [{"value": "0", "label": "Failed"}, {"value": "2", "label": "Successful"}]
+    }
+  }]
+}
+```
+
+These settings describe already authorized, supported columns; they do not
+grant table/column access. Query-specific meanings override matching legacy sync
+meanings, with legacy descriptions retained when no query override exists.
+Changing query semantics alone does not force sync reconciliation.
 
 MySQL resource IDs start with `mysqlrow:` and include the selected database as the
 schema portion. Templates use direct `{{.column}}` interpolation, not SQL; template
@@ -381,6 +409,29 @@ query endpoint. Generation never automatically executes a business query. A
 changed question, source or closed dialog discards pending responses and stale
 drafts/results. Execution still revalidates the SQL, live catalog, read-only
 transaction and query budgets; a generated draft is not an approval or a bypass.
+
+### Text2SQL in ordinary knowledge-base chat
+
+Ordinary web chat also discovers active, query-enabled database sources in the
+selected whole knowledge bases, including sources with no synchronized documents.
+After question understanding, the selected chat model uses live filtered schemas
+and business semantics to choose between a live business query and the existing
+document-answering route. Database questions automatically generate and execute
+one supported read-only SELECT through the same authorization, audit and budget
+checks; this does not change the separate console's manual confirmation flow.
+
+The answer displays the actual executed SQL before a summary grounded in returned
+rows, with empty results and truncation explicitly distinguished. A successful
+database route skips document retrieval rather than treating missing documents
+as missing business data. Planning/query errors are surfaced, not silently
+replaced with document answers. There is no automatic SQL repair or multi-source
+join in this flow. Generation and schema collection share a 90-second deadline;
+execution keeps its stricter query timeout.
+
+Automatic database access only applies to authenticated web users selecting
+whole knowledge bases in their current workspace. File-only, tag-constrained,
+cross-workspace and machine scopes are not expanded into database access.
+Agent tool allowlists are unchanged; Agent mode still requires `query_database`.
 
 Query schema discovery reports `columns` and `column_types` using the same
 catalog type/generated-column rules as execution. Binary fields (such as

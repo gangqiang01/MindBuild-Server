@@ -44,18 +44,26 @@ type ColumnEnum struct {
 	Label string `json:"label"`
 }
 
+type QueryMapping struct {
+	ResourceID         string                  `json:"resource_id"`
+	Description        string                  `json:"description,omitempty"`
+	ColumnDescriptions map[string]string       `json:"column_descriptions,omitempty"`
+	ColumnEnums        map[string][]ColumnEnum `json:"column_enums,omitempty"`
+}
+
 // RowSettings bounds an entire sync, not just a page. Hashes and identities live
 // in the persisted cursor, so datasets above 10,000 rows require a repository-
 // backed identity store rather than increasing this limit.
 type RowSettings struct {
-	Mappings          []RowMapping `json:"mappings"`
-	PageSize          int          `json:"page_size,omitempty"`
-	MaxRows           int          `json:"max_rows,omitempty"`
-	ReconcileInterval int          `json:"reconcile_interval,omitempty"`
-	QueryEnabled      *bool        `json:"query_enabled,omitempty"`
-	SyncEnabled       *bool        `json:"sync_enabled,omitempty"`
-	QueryResourceIDs  []string     `json:"query_resource_ids,omitempty"`
-	SyncResourceIDs   []string     `json:"sync_resource_ids,omitempty"`
+	Mappings          []RowMapping   `json:"mappings"`
+	PageSize          int            `json:"page_size,omitempty"`
+	MaxRows           int            `json:"max_rows,omitempty"`
+	ReconcileInterval int            `json:"reconcile_interval,omitempty"`
+	QueryEnabled      *bool          `json:"query_enabled,omitempty"`
+	SyncEnabled       *bool          `json:"sync_enabled,omitempty"`
+	QueryResourceIDs  []string       `json:"query_resource_ids,omitempty"`
+	SyncResourceIDs   []string       `json:"sync_resource_ids,omitempty"`
+	QueryMappings     []QueryMapping `json:"query_mappings,omitempty"`
 }
 
 type RowPreview struct {
@@ -88,7 +96,46 @@ func parseRowSettings(cfg *types.DataSourceConfig) (RowSettings, error) {
 	if s.QueryEnabled != nil && !*s.QueryEnabled && s.SyncEnabled != nil && !*s.SyncEnabled {
 		return s, errors.New("at least one database capability must be enabled")
 	}
+	if err := validateQueryMappings(s.QueryMappings); err != nil {
+		return s, err
+	}
 	return s, nil
+}
+
+func validateQueryMappings(mappings []QueryMapping) error {
+	if len(mappings) > 100 {
+		return errors.New("too many database query mappings")
+	}
+	seen := map[string]bool{}
+	for _, mapping := range mappings {
+		if mapping.ResourceID == "" || seen[mapping.ResourceID] ||
+			len(mapping.Description) > 1024 || !utf8.ValidString(mapping.Description) ||
+			strings.Contains(mapping.Description, "{{") || strings.Contains(mapping.Description, "}}") ||
+			len(mapping.ColumnDescriptions) > maxDiscoveredColumns {
+			return errors.New("invalid database query table description")
+		}
+		seen[mapping.ResourceID] = true
+		selected := map[string]bool{}
+		for name, description := range mapping.ColumnDescriptions {
+			if len(description) > 1024 || !utf8.ValidString(description) ||
+				strings.Contains(description, "{{") || strings.Contains(description, "}}") {
+				return errors.New("invalid database query column description")
+			}
+			selected[name] = true
+		}
+		for name := range mapping.ColumnEnums {
+			selected[name] = true
+		}
+		for name := range selected {
+			if !identifier.MatchString(name) || sensitiveColumn.MatchString(name) {
+				return errors.New("query descriptions must reference non-sensitive identifier columns")
+			}
+		}
+		if err := validateColumnEnums(RowMapping{ColumnEnums: mapping.ColumnEnums}, selected); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DatabaseScope preserves the legacy shared table selection when a scope is

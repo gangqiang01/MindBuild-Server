@@ -54,3 +54,23 @@ func TestChatManageNeedsRetrieval(t *testing.T) {
 		})
 	}
 }
+
+func TestDatabaseQueryContextSkipsRetrievalAndClones(t *testing.T) {
+	cm := &ChatManage{
+		PipelineState: PipelineState{
+			Intent:        IntentKBSearch,
+			DatabaseQuery: &DatabaseQueryContext{SourceID: "source", SQL: "SELECT id FROM orders", ResultJSON: `{"rows":[]}`},
+		},
+	}
+	if cm.NeedsRetrieval() {
+		t.Fatal("live database answers must not fall through to document retrieval")
+	}
+	cloned := cm.Clone()
+	if cloned.DatabaseQuery == nil || *cloned.DatabaseQuery != *cm.DatabaseQuery {
+		t.Fatal("clone lost the database result")
+	}
+	cloned.DatabaseQuery.SQL = "changed"
+	if cloned.DatabaseQuery.SQL == cm.DatabaseQuery.SQL {
+		t.Fatal("clone shares mutable query context")
+	}
+}

@@ -197,6 +197,48 @@ func TestStreamReportsEmptyLengthTruncation(t *testing.T) {
 	require.Equal(t, []event.AgentFinalAnswerData{want}, bus.finalAnswerEvents())
 }
 
+func TestStreamDatabaseSQLPrecedesAnswerAndPreservesEmptyFallback(t *testing.T) {
+	for _, truncated := range []bool{false, true} {
+		t.Run(map[bool]string{false: "answer", true: "empty truncated answer"}[truncated], func(t *testing.T) {
+			bus := &syncEventBus{}
+			chunks := []types.StreamResponse{
+				{ResponseType: types.ResponseTypeAnswer, Content: "There are no orders."},
+				{ResponseType: types.ResponseTypeAnswer, Done: true},
+			}
+			want := []event.AgentFinalAnswerData{
+				{Content: "```sql\nSELECT id FROM ONLY public.orders AS orders LIMIT 100\n```\n\n"},
+				{Content: "There are no orders."},
+				{Done: true},
+			}
+			if truncated {
+				chunks = []types.StreamResponse{{ResponseType: types.ResponseTypeAnswer, Done: true, FinishReason: "length"}}
+				want = append(want[:1], event.AgentFinalAnswerData{Content: EmptyTruncatedAnswerFallback, Done: true, Truncated: true})
+			}
+			cm := &types.ChatManage{
+				PipelineState: types.PipelineState{DatabaseQuery: &types.DatabaseQueryContext{SQL: "SELECT id FROM ONLY public.orders AS orders LIMIT 100"}},
+			}
+			cm.EventBus = bus
+			plugin := &PluginChatCompletionStream{modelService: &stubModelService{
+				model: &openStreamChat{chunks: chunks, closeStream: true},
+			}}
+			require.Nil(t, plugin.OnEvent(context.Background(), types.CHAT_COMPLETION_STREAM, cm, func() *PluginError { return nil }))
+			require.Eventually(t, func() bool {
+				events := bus.finalAnswerEvents()
+				return len(events) > 0 && events[len(events)-1].Done
+			}, 2*time.Second, 5*time.Millisecond)
+			require.Equal(t, want, bus.finalAnswerEvents())
+			bus.mu.Lock()
+			defer bus.mu.Unlock()
+			answerID := bus.events[0].ID
+			for _, evt := range bus.events {
+				if evt.Type == types.EventType(event.EventAgentFinalAnswer) {
+					require.Equal(t, answerID, evt.ID, "SQL and answer must persist as one response")
+				}
+			}
+		})
+	}
+}
+
 func TestStreamMarksPartialLengthTruncation(t *testing.T) {
 	for _, finishReason := range []string{"length", "max_tokens", "max_output_tokens"} {
 		t.Run(finishReason, func(t *testing.T) {

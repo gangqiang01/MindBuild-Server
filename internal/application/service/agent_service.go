@@ -1343,6 +1343,19 @@ func (s *agentService) registerTools(
 		logger.Infof(ctx, "search_memory not registered: long-term memory is off for this request")
 	}
 
+	// query_database has no per-agent switch (it is opt-in via allowed_tools),
+	// but a bound business database source is what makes it useful, and an agent
+	// pointed at a knowledge base with such a source should be able to answer
+	// live data questions without the caller remembering to tick the tool. So
+	// register it whenever an in-scope knowledge base has an active, query-
+	// capable database source. The tool's executor still enforces per-call
+	// membership, tenant and scope authorization; this only decides availability.
+	// dedupStrings below collapses a duplicate if allowed_tools already named it.
+	if s.databaseAccess != nil &&
+		s.databaseAccess.HasQueryableDatabaseSource(ctx, config.SearchTargets.GetAllKnowledgeBaseIDs()) {
+		allowedTools = append(allowedTools, tools.ToolQueryDatabase)
+	}
+
 	// Tool capability sets — used by the hard safety nets below to drop tools
 	// whose runtime prerequisite (a matching KB surface) is missing.
 	//

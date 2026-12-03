@@ -231,6 +231,51 @@ func TestDatabaseSQLDraftModelResponse(t *testing.T) {
 	}
 }
 
+func TestDatabaseChatPlan(t *testing.T) {
+	sources := []databaseSourceRef{{ID: "source", Name: "Orders", Type: types.ConnectorTypePostgresDatabase}}
+	schemas := []json.RawMessage{json.RawMessage(`{"data_source_id":"source","schema":[{"name":"public.orders","description":"Customer orders","columns":["id","status"]}]}`)}
+	for _, tc := range []struct {
+		name     string
+		content  string
+		modelErr error
+		wantErr  string
+		document bool
+	}{
+		{name: "live business query", content: `{"use_database":true,"data_source_id":"source","sql":" SELECT id FROM public.orders "}`},
+		{name: "document question", content: `{"use_database":false,"data_source_id":"","sql":""}`, document: true},
+		{name: "missing decision", content: `{"data_source_id":"source","sql":"SELECT id FROM public.orders"}`, wantErr: "invalid decision"},
+		{name: "invalid json", content: `not JSON`, wantErr: "invalid decision"},
+		{name: "wrong decision type", content: `{"use_database":"true"}`, wantErr: "invalid decision"},
+		{name: "inconsistent document sql", content: `{"use_database":false,"sql":"SELECT id FROM public.orders"}`, wantErr: "inconsistent"},
+		{name: "inconsistent document source", content: `{"use_database":false,"data_source_id":"source"}`, wantErr: "inconsistent"},
+		{name: "unauthorized source", content: `{"use_database":true,"data_source_id":"other","sql":"SELECT id FROM public.orders"}`, wantErr: "authorized database scope"},
+		{name: "unsupported question", content: `{"use_database":true,"data_source_id":"source","sql":""}`, wantErr: "supported query"},
+		{name: "model failure", modelErr: errors.New("fixture unavailable"), wantErr: "fixture unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := &databaseSQLChatFixture{response: &types.ChatResponse{Content: tc.content}, err: tc.modelErr}
+			svc := &DatabaseAccess{models: databaseSQLModelFixture{
+				model: model, metadata: &types.Model{ID: "summary-model", Type: types.ModelTypeKnowledgeQA},
+			}}
+			plan, err := svc.requestDatabaseChatPlan(context.Background(), "summary-model", "List orders", sources, schemas)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, plan)
+				return
+			}
+			require.NoError(t, err)
+			if tc.document {
+				require.Nil(t, plan)
+			} else {
+				require.Equal(t, "source", plan.SourceID)
+				require.Equal(t, "SELECT id FROM public.orders", plan.SQL)
+			}
+			require.Contains(t, model.messages[1].Content, "Customer orders")
+			require.Contains(t, model.messages[1].Content, "List orders")
+		})
+	}
+}
+
 func TestDatabaseSQLDraftRejectsUnavailableOrNonChatModel(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

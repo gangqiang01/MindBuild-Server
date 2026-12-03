@@ -465,6 +465,7 @@ func (c *Connector) QuerySchema(ctx context.Context, cfg *types.DataSourceConfig
 		return nil, err
 	}
 	mappings := map[string]RowMapping{}
+	queryMappings := map[string]QueryMapping{}
 	if !types.IsDatabaseDictionary(c.kind) {
 		settings, err := parseRowSettings(cfg)
 		if err != nil {
@@ -479,6 +480,9 @@ func (c *Connector) QuerySchema(ctx context.Context, cfg *types.DataSourceConfig
 				return nil, err
 			}
 			mappings[mapping.ResourceID] = mapping
+		}
+		for _, mapping := range settings.QueryMappings {
+			queryMappings[mapping.ResourceID] = mapping
 		}
 	}
 	var result []types.Resource
@@ -500,9 +504,20 @@ func (c *Connector) QuerySchema(ctx context.Context, cfg *types.DataSourceConfig
 				enums[name] = entries
 			}
 		}
+		queryMapping := queryMappings[resourceID]
+		for name, description := range queryMapping.ColumnDescriptions {
+			if slices.Contains(t.Columns, name) {
+				descriptions[name] = description
+			}
+		}
+		for name, entries := range queryMapping.ColumnEnums {
+			if slices.Contains(t.Columns, name) {
+				enums[name] = entries
+			}
+		}
 		result = append(result, types.Resource{ExternalID: resourceID, Name: t.label(), Type: "table",
 			Metadata: map[string]interface{}{"columns": t.Columns, "column_types": t.ColumnTypes,
-				"column_descriptions": descriptions, "column_enums": enums, "relationships": []string{}}})
+				"description": queryMapping.Description, "column_descriptions": descriptions, "column_enums": enums, "relationships": []string{}}})
 	}
 	slices.SortFunc(result, func(a, b types.Resource) int { return strings.Compare(a.Name, b.Name) })
 	return result, nil

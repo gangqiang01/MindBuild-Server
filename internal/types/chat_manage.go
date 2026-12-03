@@ -178,10 +178,18 @@ func (c *ChatManage) RecordRetrievalCut(stage string, candidates int) {
 
 // PipelineState holds mutable intermediate data that plugins read and write
 // as the pipeline progresses.
+type DatabaseQueryContext struct {
+	SourceID   string `json:"source_id"`
+	SourceName string `json:"source_name"`
+	SQL        string `json:"sql"`
+	ResultJSON string `json:"result_json"`
+}
+
 type PipelineState struct {
-	RewriteQuery string      `json:"rewrite_query,omitempty"`
-	Intent       QueryIntent `json:"intent,omitempty"`
-	History      []*History  `json:"history,omitempty"`
+	DatabaseQuery *DatabaseQueryContext `json:"-"`
+	RewriteQuery  string                `json:"rewrite_query,omitempty"`
+	Intent        QueryIntent           `json:"intent,omitempty"`
+	History       []*History            `json:"history,omitempty"`
 	// HistoryLoaded records that History was fetched this turn, so an empty
 	// History (a first turn) is not fetched again by a later stage.
 	HistoryLoaded bool `json:"-"`
@@ -243,6 +251,9 @@ type ChatManage struct {
 // user web search is unavailable. All other intents delegate to
 // QueryIntent.NeedsKBRetrieval().
 func (c *ChatManage) NeedsRetrieval() bool {
+	if c.DatabaseQuery != nil {
+		return false
+	}
 	if c.Intent == IntentWebSearch {
 		return c.WebSearchEnabled
 	}
@@ -307,6 +318,11 @@ func (c *ChatManage) Clone() *ChatManage {
 	entityKnowledge := make(map[string]string)
 	maps.Copy(entityKnowledge, c.EntityKnowledge)
 
+	var databaseQuery *DatabaseQueryContext
+	if c.DatabaseQuery != nil {
+		copy := *c.DatabaseQuery
+		databaseQuery = &copy
+	}
 	return &ChatManage{
 		PipelineRequest: PipelineRequest{
 			Query:                    c.Query,
@@ -355,6 +371,7 @@ func (c *ChatManage) Clone() *ChatManage {
 			IntentPromptOverrides:    maps.Clone(c.IntentPromptOverrides),
 		},
 		PipelineState: PipelineState{
+			DatabaseQuery:        databaseQuery,
 			RewriteQuery:         c.RewriteQuery,
 			Intent:               c.Intent,
 			ImageDescription:     c.ImageDescription,
@@ -386,6 +403,7 @@ const (
 	WEB_FETCH              EventType = "web_fetch"
 	CHUNK_MERGE            EventType = "chunk_merge"
 	DATA_ANALYSIS          EventType = "data_analysis"
+	DATABASE_QUERY         EventType = "database_query"
 	INTO_CHAT_MESSAGE      EventType = "into_chat_message"
 	CHAT_COMPLETION        EventType = "chat_completion"
 	CHAT_COMPLETION_STREAM EventType = "chat_completion_stream"
@@ -446,6 +464,7 @@ var Pipeline = map[string][]EventType{
 	"rag_stream": {
 		LOAD_HISTORY,
 		QUERY_UNDERSTAND,
+		DATABASE_QUERY,
 		CHUNK_SEARCH_PARALLEL,
 		CHUNK_RERANK,
 		CHUNK_MERGE,

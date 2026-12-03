@@ -42,6 +42,50 @@ func TestEndpointRequestIdentity(t *testing.T) {
 	}
 }
 
+func TestEndpointEndUserIdentity(t *testing.T) {
+	t.Setenv("SSRF_WHITELIST", "127.0.0.1")
+	ep := Endpoint{Headers: map[string]string{
+		"x-litellm-end-user-id": "static@example.test", "X-Custom": "preserved",
+	}}
+	for _, tc := range []struct {
+		name      string
+		user      *types.User
+		principal types.Principal
+		want      string
+	}{
+		{name: "first user", user: &types.User{ID: "user-a", Email: "alice@example.test"},
+			principal: types.Principal{Type: types.PrincipalWebUser, ID: "user-a"}, want: "alice@example.test"},
+		{name: "second user", user: &types.User{ID: "user-b", Email: " bob@example.test "},
+			principal: types.Principal{Type: types.PrincipalWebUser, ID: "user-b"}, want: "bob@example.test"},
+		{name: "system request"},
+		{name: "missing email", user: &types.User{ID: "user-a"},
+			principal: types.Principal{Type: types.PrincipalWebUser, ID: "user-a"}},
+		{name: "mismatched identity", user: &types.User{ID: "user-a", Email: "alice@example.test"},
+			principal: types.Principal{Type: types.PrincipalWebUser, ID: "user-b"}},
+		{name: "machine request", user: &types.User{ID: "user-a", Email: "alice@example.test"},
+			principal: types.Principal{Type: types.PrincipalMCPEndpoint, ID: "endpoint"}},
+		{name: "synthetic user", user: &types.User{ID: "system-42", Email: "system@example.test"},
+			principal: types.Principal{Type: types.PrincipalWebUser, ID: "system-42"}},
+		{name: "unauthenticated user", user: &types.User{ID: "user-a", Email: "alice@example.test"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := types.WithPrincipal(context.Background(), tc.principal)
+			if tc.user != nil {
+				ctx = context.WithValue(ctx, types.UserContextKey, tc.user)
+			}
+			// Tenant/model scope and cancellation detachment must not replace the human identity.
+			ctx = types.WithExecutionTenant(context.WithoutCancel(ctx), 99)
+			for _, stream := range []bool{false, true} {
+				req, _, err := ep.NewRequest(ctx, "http://127.0.0.1/v1/chat/completions", map[string]any{}, stream)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, req.Header.Get("x-litellm-end-user-id"))
+				require.Equal(t, "preserved", req.Header.Get("X-Custom"))
+			}
+			require.Equal(t, "static@example.test", ep.Headers["x-litellm-end-user-id"])
+		})
+	}
+}
+
 func TestDoKeepsHeadersOnHTTPError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Retry-After", "12")

@@ -222,6 +222,7 @@ func (s *sessionService) KnowledgeQA(
 			AddIf(hasHistory, types.LOAD_HISTORY).
 			Add(types.MEMORY_RECALL).
 			Add(types.QUERY_UNDERSTAND).
+			Add(types.DATABASE_QUERY).
 			Add(types.CHUNK_SEARCH_PARALLEL).
 			Add(types.CHUNK_RERANK).
 			AddIf(webSearchEnabled, types.WEB_FETCH).

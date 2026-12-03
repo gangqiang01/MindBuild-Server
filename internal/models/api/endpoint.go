@@ -132,10 +132,19 @@ func (e Endpoint) newPost(ctx context.Context, url string, data []byte, contentT
 	secutils.ApplyCustomHeaders(req, e.Headers)
 	// Identity belongs to this call, not the shared model configuration or
 	// a per-request UUID. Derived contexts retain it across turns and retries.
-	req.Header.Set("User-Agent", "WeKnora")
+	req.Header.Set("User-Agent", "MindBuilder")
 	req.Header.Del("X-Conversation-ID")
 	if sessionID, ok := types.SessionIDFromContext(ctx); ok {
 		req.Header.Set("X-Conversation-ID", sessionID)
+	}
+	req.Header.Del("X-Litellm-End-User-Id")
+	user, ok := ctx.Value(types.UserContextKey).(*types.User)
+	principal, authenticated := types.PrincipalFromContext(ctx)
+	if ok && user != nil && authenticated && principal.Type == types.PrincipalWebUser &&
+		principal.ID == user.ID && !types.IsSyntheticUserID(user.ID) {
+		if email := strings.TrimSpace(user.Email); email != "" {
+			req.Header.Set("X-Litellm-End-User-Id", email)
+		}
 	}
 	return req, nil
 }
