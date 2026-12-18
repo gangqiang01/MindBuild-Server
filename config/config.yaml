@@ -1,15 +1,15 @@
 # Server configuration
 server:
-  port: 8090
+  port: 8091
   host: "0.0.0.0"
 
 database:
-  driver: sqlite
-  host: localhost
+  driver: postgres
+  host: 172.21.73.210
   port: 5432
-  user: ""
-  password: ""
-  name: "weknora"
+  user: "postgres"
+  password: "advantech1990"
+  name: "mindBuilder"
   path: ./data/weknora.db
 
 vector_database:

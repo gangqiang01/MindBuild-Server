@@ -1,6 +1,7 @@
 # 忽略所有隐藏文件和目录
 .*
 # 但不忽略特定隐藏文件和目录
+!.env
 !.env.example
 !.gitignore
 !.github/

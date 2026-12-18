@@ -321,6 +321,12 @@ A modular pipeline from document parsing, vectorization and retrieval to LLM inf
 
 ### Supported backends
 
+Requests through the shared model API client (including LiteLLM/OpenAI-compatible
+chat, streaming, embeddings and rerank) include `x-litellm-end-user-id` with the
+authenticated user's account email. It is request-scoped, not a static model
+header. Calls without a real user's email omit the header and otherwise behave
+as before.
+
 | Component | Options |
 |-----------|---------|
 | [LLMs](https://weknora.weixin.qq.com/docs/03-features/06-models) | 29 built-in vendors, including OpenAI / Azure OpenAI / Anthropic / DeepSeek / Qwen / Zhipu / Hunyuan / Doubao / Gemini / MiniMax / NVIDIA / SiliconFlow / OpenRouter / LiteLLM / Ollama |

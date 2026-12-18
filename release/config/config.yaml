@@ -4,8 +4,9 @@ server:
   host: "0.0.0.0"
 
 database:
+  #sqlite|postgres
   driver: sqlite
-  host: localhost
+  host: postgres
   port: 5432
   user: ""
   password: ""
