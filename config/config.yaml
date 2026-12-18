@@ -146,6 +146,6 @@ admin_bootstrap:
   enabled: true
   username: admin
   email: admin@advantech.com.cn
-  password: "@dmin123"
+  password: "Advantech@123"
   # Name of the shared workspace the admin is bound to. Empty means "Default".
   default_tenant_name: "Default"
