@@ -221,6 +221,35 @@ GRANT SELECT ON public.other_docs, public.temporal_docs TO rows_reader;`)
 	}
 	config.Settings["page_size"] = 2
 
+	t.Run("query catalog supports attributes with and without generated metadata", func(t *testing.T) {
+		execSQL(`CREATE TABLE public.query_catalog_compat (
+id bigint, title text, computed bigint GENERATED ALWAYS AS (id + 1) STORED, payload bytea);
+GRANT SELECT ON public.query_catalog_compat TO rows_reader;`)
+		connCfg, err := postgresConfig(target, "isolated-test-only")
+		require.NoError(t, err)
+		conn, err := pgx.ConnectConfig(ctx, connCfg)
+		require.NoError(t, err)
+		defer closeConnection(conn)
+		for _, legacy := range []bool{false, true} {
+			query := postgresQueryColumns
+			if legacy {
+				// Emulate the pre-12 pg_attribute row shape on the owned test server.
+				query = strings.Replace(query, "JOIN pg_catalog.pg_attribute a",
+					"JOIN (SELECT attrelid, attname, atttypid, attnum, attisdropped FROM pg_catalog.pg_attribute) a", 1)
+			}
+			rows, err := conn.Query(ctx, query, "public", "query_catalog_compat")
+			require.NoError(t, err)
+			columns, err := readQueryColumns(rows, false)
+			rows.Close()
+			require.NoError(t, err)
+			expected := []column{{Name: "id", Type: "int8"}, {Name: "title", Type: "text"}}
+			if legacy {
+				expected = append(expected, column{Name: "computed", Type: "int8"})
+			}
+			require.ElementsMatch(t, expected, columns)
+		}
+	})
+
 	t.Run("date time and timestamps render by database type", func(t *testing.T) {
 		m := RowMapping{ResourceID: "pgrow:public.temporal_docs", PrimaryKey: "id", UpdatedAt: "updated", TitleTemplate: "{{.id}}",
 			BodyTemplate: "{{.day}}|{{.wall}}|{{.instant}}|{{.clock}}|{{.empty_date}}"}

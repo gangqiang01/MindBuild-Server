@@ -25,10 +25,11 @@ var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
 var sensitiveColumn = regexp.MustCompile(`(?i)(password|passwd|secret|token|credential|private_?key|api_?key|authorization|access_?key|ssn|social_?security|credit_?card|card_?number|cvv)`)
 
 type table struct {
-	Schema      string            `json:"schema"`
-	Name        string            `json:"name"`
-	Columns     []string          `json:"columns"`
-	ColumnTypes map[string]string `json:"-"`
+	Schema        string            `json:"schema"`
+	Name          string            `json:"name"`
+	Columns       []string          `json:"columns"`
+	ColumnTypes   map[string]string `json:"-"`
+	VirtualFields []VirtualField    `json:"-"`
 }
 
 func (t table) label() string { return t.Schema + "." + t.Name }
@@ -65,6 +66,7 @@ type catalog struct {
 	tables       func(context.Context) ([]table, error)
 	columns      func(context.Context, table) ([]column, error)
 	queryColumns func(context.Context, table) ([]column, error)
+	columnTypes  func(context.Context, table) ([]column, error)
 	close        func()
 }
 
@@ -460,10 +462,6 @@ func (c *Connector) QuerySchema(ctx context.Context, cfg *types.DataSourceConfig
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	e, err = c.selectedQueryTables(ctx, e, password, ids)
-	if err != nil {
-		return nil, err
-	}
 	mappings := map[string]RowMapping{}
 	queryMappings := map[string]QueryMapping{}
 	if !types.IsDatabaseDictionary(c.kind) {
@@ -484,6 +482,10 @@ func (c *Connector) QuerySchema(ctx context.Context, cfg *types.DataSourceConfig
 		for _, mapping := range settings.QueryMappings {
 			queryMappings[mapping.ResourceID] = mapping
 		}
+	}
+	e, err = c.selectedQueryTables(ctx, e, password, ids, queryMappings)
+	if err != nil {
+		return nil, err
 	}
 	var result []types.Resource
 	for resourceID, t := range c.resources(e) {
@@ -515,8 +517,21 @@ func (c *Connector) QuerySchema(ctx context.Context, cfg *types.DataSourceConfig
 				enums[name] = entries
 			}
 		}
+		cols := make([]string, len(t.Columns))
+		copy(cols, t.Columns)
+		colTypes := make(map[string]string, len(t.ColumnTypes)+len(queryMapping.Fields))
+		for name, kind := range t.ColumnTypes {
+			colTypes[name] = kind
+		}
+		for _, vf := range queryMapping.Fields {
+			if validateVirtualField(vf, nil) != nil || slices.Contains(cols, vf.Name) {
+				continue
+			}
+			cols = append(cols, vf.Name)
+			colTypes[vf.Name] = string(vf.Type)
+		}
 		result = append(result, types.Resource{ExternalID: resourceID, Name: t.label(), Type: "table",
-			Metadata: map[string]interface{}{"columns": t.Columns, "column_types": t.ColumnTypes,
+			Metadata: map[string]interface{}{"columns": cols, "column_types": colTypes,
 				"description": queryMapping.Description, "column_descriptions": descriptions, "column_enums": enums, "relationships": []string{}}})
 	}
 	slices.SortFunc(result, func(a, b types.Resource) int { return strings.Compare(a.Name, b.Name) })

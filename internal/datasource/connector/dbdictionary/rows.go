@@ -37,6 +37,7 @@ type RowMapping struct {
 	SelectedColumns    []string                `json:"selected_columns,omitempty"`
 	ColumnDescriptions map[string]string       `json:"column_descriptions,omitempty"`
 	ColumnEnums        map[string][]ColumnEnum `json:"column_enums,omitempty"`
+	Fields             []VirtualField          `json:"fields,omitempty"`
 }
 
 type ColumnEnum struct {
@@ -49,6 +50,7 @@ type QueryMapping struct {
 	Description        string                  `json:"description,omitempty"`
 	ColumnDescriptions map[string]string       `json:"column_descriptions,omitempty"`
 	ColumnEnums        map[string][]ColumnEnum `json:"column_enums,omitempty"`
+	Fields             []VirtualField          `json:"fields,omitempty"`
 }
 
 // RowSettings bounds an entire sync, not just a page. Hashes and identities live
@@ -64,11 +66,6 @@ type RowSettings struct {
 	QueryResourceIDs  []string       `json:"query_resource_ids,omitempty"`
 	SyncResourceIDs   []string       `json:"sync_resource_ids,omitempty"`
 	QueryMappings     []QueryMapping `json:"query_mappings,omitempty"`
-}
-
-type RowPreview struct {
-	Items     []types.FetchedItem `json:"items"`
-	Truncated bool                `json:"truncated"`
 }
 
 var rowPlaceholder = regexp.MustCompile(`\{\{\s*\.?([A-Za-z_][A-Za-z0-9_]{0,62})\s*\}\}`)
@@ -115,6 +112,9 @@ func validateQueryMappings(mappings []QueryMapping) error {
 			return errors.New("invalid database query table description")
 		}
 		seen[mapping.ResourceID] = true
+		if err := validateVirtualFields(mapping.Fields, nil); err != nil {
+			return err
+		}
 		selected := map[string]bool{}
 		for name, description := range mapping.ColumnDescriptions {
 			if len(description) > 1024 || !utf8.ValidString(description) ||
@@ -196,6 +196,10 @@ func rowTemplateColumns(text string) ([]string, error) {
 }
 
 func (m RowMapping) columns() ([]string, error) {
+	virtual := map[string]VirtualField{}
+	for _, vf := range m.Fields {
+		virtual[vf.Name] = vf
+	}
 	names := []string{m.PrimaryKey}
 	for _, name := range []string{m.UpdatedAt, m.DeletedColumn} {
 		if name != "" {
@@ -207,7 +211,16 @@ func (m RowMapping) columns() ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		names = append(names, refs...)
+		for _, name := range refs {
+			// A template placeholder that names a virtual field resolves to its
+			// physical JSON source column (fetched so its value can be extracted
+			// at render time); other placeholders are physical columns.
+			if vf, ok := virtual[name]; ok {
+				names = append(names, vf.Column)
+			} else {
+				names = append(names, name)
+			}
+		}
 	}
 	names = append(names, m.MetadataColumns...)
 	names = append(names, m.SelectedColumns...)
@@ -234,6 +247,14 @@ func validateRowMappings(prefix string, s RowSettings) error {
 				return errors.New("duplicate selected database column")
 			}
 			selected[name] = true
+		}
+		if err := validateVirtualFields(m.Fields, nil); err != nil {
+			return err
+		}
+		for _, vf := range m.Fields {
+			if selected[vf.Name] {
+				return errors.New("virtual field name collides with a selected column")
+			}
 		}
 		for name, description := range m.ColumnDescriptions {
 			if !selected[name] || len(description) > 1024 || !utf8.ValidString(description) ||
@@ -456,20 +477,35 @@ func renderRow(m RowMapping, values map[string]any, kinds map[string]string, mys
 			return item, "", err
 		}
 	}
+	virtualByName := map[string]VirtualField{}
+	for _, vf := range m.Fields {
+		virtualByName[vf.Name] = vf
+	}
 	render := func(template string, explainEnums bool) (string, error) {
 		var out strings.Builder
 		position := 0
 		for _, match := range rowPlaceholder.FindAllStringSubmatchIndex(template, -1) {
 			name := template[match[2]:match[3]]
-			text, err := rowColumnText(values[name], kinds[name], mysql)
-			if err != nil {
-				return "", err
-			}
-			if explainEnums && values[name] != nil {
-				for _, entry := range m.ColumnEnums[name] {
-					if entry.Value == text {
-						text += " (" + entry.Label + ")"
-						break
+			var text string
+			var err error
+			if vf, isVirtual := virtualByName[name]; isVirtual && kinds[name] == "" {
+				// Virtual field placeholder with no physical column of that name:
+				// extract the value from the configured JSON source column.
+				text, err = virtualValueText(values[vf.Column], vf.Key)
+				if err != nil {
+					return "", err
+				}
+			} else {
+				text, err = rowColumnText(values[name], kinds[name], mysql)
+				if err != nil {
+					return "", err
+				}
+				if explainEnums && values[name] != nil {
+					for _, entry := range m.ColumnEnums[name] {
+						if entry.Value == text {
+							text += " (" + entry.Label + ")"
+							break
+						}
 					}
 				}
 			}
@@ -588,6 +624,10 @@ AND a.attnum>0 AND NOT a.attisdropped AND has_column_privilege(c.oid,a.attnum,'S
 	for _, col := range columns {
 		kinds[col.Name] = col.Type
 	}
+	virtualSources := make(map[string]bool, len(m.Fields))
+	for _, vf := range m.Fields {
+		virtualSources[vf.Column] = true
+	}
 	for _, name := range t.Columns {
 		kind, exists := kinds[name]
 		if !exists {
@@ -596,9 +636,16 @@ AND a.attnum>0 AND NOT a.attisdropped AND has_column_privilege(c.oid,a.attnum,'S
 		if sensitiveColumn.MatchString(name) {
 			return nil, fmt.Errorf("row mapping column %q is sensitive", name)
 		}
-		if !rowScalarType(kind) {
-			return nil, fmt.Errorf("row mapping column %q has unsupported type %q", name, kind)
+		if rowScalarType(kind) {
+			continue
 		}
+		// Non-scalar columns are admitted only when they are the JSON/JSONB
+		// source of a configured virtual field; their values are extracted into
+		// scalar text at render time, never rendered or queried as raw JSON.
+		if virtualSources[name] && rowJsonType(kind) {
+			continue
+		}
+		return nil, fmt.Errorf("row mapping column %q has unsupported type %q", name, kind)
 	}
 	if !rowPKType(kinds[m.PrimaryKey]) || m.UpdatedAt != "" && !rowTimestampType(kinds[m.UpdatedAt]) {
 		return nil, errors.New("row mapping requires a scalar key and timestamp updated_at")
@@ -761,8 +808,8 @@ func (c *Connector) fetchRowStream(ctx context.Context, cfg *types.DataSourceCon
 	return next, nil
 }
 
-func (c *Connector) previewRows(ctx context.Context, cfg *types.DataSourceConfig) (*RowPreview, error) {
-	result := &RowPreview{Items: []types.FetchedItem{}}
+func (c *Connector) previewRows(ctx context.Context, cfg *types.DataSourceConfig) (*datasource.RowPreview, error) {
+	result := &datasource.RowPreview{Items: []types.FetchedItem{}}
 	_, err := c.walkRows(ctx, cfg, nil, true, rowPreviewLimit+1, func(item types.FetchedItem) error {
 		if len(result.Items) < rowPreviewLimit {
 			result.Items = append(result.Items, item)
@@ -775,7 +822,7 @@ func (c *Connector) previewRows(ctx context.Context, cfg *types.DataSourceConfig
 }
 
 // PreviewRows returns up to 20 rendered documents without advancing sync state.
-func (c *Connector) PreviewRows(ctx context.Context, cfg *types.DataSourceConfig) (*RowPreview, error) {
+func (c *Connector) PreviewRows(ctx context.Context, cfg *types.DataSourceConfig) (*datasource.RowPreview, error) {
 	return c.previewRows(ctx, cfg)
 }
 

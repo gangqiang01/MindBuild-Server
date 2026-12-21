@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/types"
 	mysqlDriver "github.com/go-sql-driver/mysql"
 	pg "github.com/pganalyze/pg_query_go/v6"
@@ -33,14 +34,6 @@ const (
 	maxQueryBytes  = 64 << 10
 )
 
-type QueryResult struct {
-	SQL       string   `json:"sql"`
-	Columns   []string `json:"columns"`
-	Rows      [][]any  `json:"rows"`
-	Truncated bool     `json:"truncated"`
-	Scope     []string `json:"scope"`
-}
-
 // QueryError exposes only stable codes; server errors can contain credentials, SQL or values.
 type QueryError struct{ Code string }
 
@@ -55,6 +48,7 @@ type queryBinding struct {
 type queryRef struct {
 	binding *queryBinding
 	name    string
+	virtual *VirtualField // non-nil when name is a JSON virtual field, not a physical column
 }
 
 func (r queryRef) ref() columnRef {
@@ -146,17 +140,33 @@ func (s *querySpec) resolve(parts []string) (queryRef, error) {
 			if result.binding != nil {
 				return queryRef{}, queryError("column_not_allowed")
 			}
-			result = queryRef{b, name}
+			result = queryRef{binding: b, name: name}
+			continue
+		}
+		if vf := findVirtualField(b.table, name); vf != nil {
+			if result.binding != nil {
+				return queryRef{}, queryError("column_not_allowed")
+			}
+			result = queryRef{binding: b, name: name, virtual: vf}
 		}
 	}
 	if result.binding == nil {
 		return queryRef{}, queryError("column_not_allowed")
 	}
-	s.refs[result.ref()] = true
+	if result.virtual == nil {
+		// Only physical refs are checked against the live catalog in
+		// verifyColumnTypes; virtual refs are validated by construction (the
+		// field exists in the projection) and their source column is not a
+		// whitelisted scalar, so they must not enter s.refs.
+		s.refs[result.ref()] = true
+	}
 	return result, nil
 }
 
 func (s *querySpec) col(r queryRef) string {
+	if r.virtual != nil {
+		return s.virtualExpr(r.binding.alias, *r.virtual)
+	}
 	return s.ident(r.binding.alias) + "." + s.ident(r.name)
 }
 
@@ -210,7 +220,7 @@ func (s *querySpec) star(qualifier []string) ([]string, error) {
 			if sensitiveColumn.MatchString(name) {
 				continue
 			}
-			r := queryRef{b, name}
+			r := queryRef{binding: b, name: name}
 			s.refs[r.ref()] = true
 			label := name
 			for _, existing := range s.labels {
@@ -960,7 +970,7 @@ func prepareDictionaryQuery(mysql bool, e endpoint, text string) (*querySpec, er
 // are: the host must pass the SSRF allowlist gate, the selected tables are
 // those discovered live from the catalog, the statement must parse as the
 // supported SELECT subset, and execution runs inside a read-only transaction.
-func (c *Connector) Query(ctx context.Context, cfg *types.DataSourceConfig, sqlText string) (*QueryResult, error) {
+func (c *Connector) Query(ctx context.Context, cfg *types.DataSourceConfig, sqlText string) (*datasource.QueryResult, error) {
 	spec, e, password, err := c.prepareQuery(ctx, cfg, sqlText)
 	if err != nil {
 		return nil, err
@@ -991,8 +1001,16 @@ func (c *Connector) prepareQuery(ctx context.Context, cfg *types.DataSourceConfi
 	if err != nil {
 		return nil, endpoint{}, "", queryError("query_not_allowed")
 	}
+	queryMappings := map[string]QueryMapping{}
+	if !types.IsDatabaseDictionary(c.kind) {
+		if settings, sErr := parseRowSettings(cfg); sErr == nil {
+			for _, mapping := range settings.QueryMappings {
+				queryMappings[mapping.ResourceID] = mapping
+			}
+		}
+	}
 	introspectCtx, cancelIntrospect := context.WithTimeout(ctx, 15*time.Second)
-	e, err = c.selectedQueryTables(introspectCtx, e, password, ids)
+	e, err = c.selectedQueryTables(introspectCtx, e, password, ids, queryMappings)
 	cancelIntrospect()
 	if err != nil {
 		return nil, endpoint{}, "", queryError("query_not_allowed")
@@ -1024,7 +1042,7 @@ var queryMySQLTypes = []string{
 	"char", "varchar", "tinytext", "text", "mediumtext", "longtext", "date", "datetime", "timestamp", "time", "year",
 }
 
-func (c *Connector) selectedQueryTables(ctx context.Context, e endpoint, password string, ids []string) (endpoint, error) {
+func (c *Connector) selectedQueryTables(ctx context.Context, e endpoint, password string, ids []string, queryMappings map[string]QueryMapping) (endpoint, error) {
 	conn, err := c.open(ctx, e, password)
 	if err != nil {
 		return e, err
@@ -1062,6 +1080,42 @@ func (c *Connector) selectedQueryTables(ctx context.Context, e endpoint, passwor
 			}
 		}
 		t.Columns = readable
+		if mapping, ok := queryMappings[c.resourcePrefix+t.label()]; ok && len(mapping.Fields) > 0 && conn.columnTypes != nil {
+			// Validate virtual field source columns against the live catalog
+			// (unfiltered, so JSON/JSONB columns are visible) and attach the
+			// valid ones. A source column that is missing or not JSON/JSONB is
+			// a configuration error surfaced here as a clear error rather than
+			// a confusing read-only execution failure at query time.
+			all, err := conn.columnTypes(ctx, *t)
+			if err != nil {
+				return e, err
+			}
+			types := make(map[string]string, len(all))
+			for _, col := range all {
+				types[col.Name] = col.Type
+			}
+			physical := make(map[string]bool, len(t.Columns))
+			for _, name := range t.Columns {
+				physical[name] = true
+			}
+			fields := make([]VirtualField, 0, len(mapping.Fields))
+			for _, vf := range mapping.Fields {
+				if validateVirtualField(vf, nil) != nil || physical[vf.Name] {
+					continue
+				}
+				kind, exists := types[vf.Column]
+				if !exists {
+					return e, fmt.Errorf("virtual field %q references unknown source column %q", vf.Name, vf.Column)
+				}
+				if !rowJsonType(kind) {
+					return e, fmt.Errorf("virtual field %q source column %q is not JSON/JSONB (type %q)", vf.Name, vf.Column, kind)
+				}
+				fields = append(fields, vf)
+			}
+			if len(fields) > 0 {
+				t.VirtualFields = fields
+			}
+		}
 	}
 	return e, nil
 }
@@ -1074,7 +1128,9 @@ WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ? AND BINARY t.TABLE_SCHEMA = BINARY
  AND BINARY t.TABLE_NAME = BINARY ? AND FIND_IN_SET('select', c.PRIVILEGES) > 0
  AND ((t.TABLE_TYPE = 'BASE TABLE' AND t.ENGINE = 'InnoDB') OR t.TABLE_TYPE = 'VIEW')`
 
-const postgresQueryColumns = `SELECT a.attname::text, ty.typname::text, a.attgenerated::text
+// attgenerated was introduced in PostgreSQL 12. Whole-row JSON lookup also
+// works on older catalogs, where generated columns do not exist.
+const postgresQueryColumns = `SELECT a.attname::text, ty.typname::text, COALESCE(pg_catalog.to_jsonb(a)->>'attgenerated', '')
 FROM pg_catalog.pg_class c
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
@@ -1139,6 +1195,32 @@ func readQueryColumns(rows queryColumnRows, mysql bool) ([]column, error) {
 	return columns, nil
 }
 
+// readAllQueryColumns reads every catalog row returned by the query-columns
+// SQL without applying the scalar type whitelist. It is used only to validate
+// that a virtual field's source column exists and is JSON/JSONB; the returned
+// columns are never exposed as queryable scalar columns — those come from
+// readQueryColumns, which filters. Running the same SQL twice (once filtered,
+// once not) only happens for tables that carry virtual fields.
+func readAllQueryColumns(rows queryColumnRows, mysql bool) ([]column, error) {
+	n := 0
+	columns := make([]column, 0)
+	for rows.Next() {
+		n++
+		var name, typ, extra string
+		if n > 2000 || rows.Scan(&name, &typ, &extra) != nil {
+			return nil, queryError("query_schema_not_allowed")
+		}
+		columns = append(columns, column{Name: name, Type: typ})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, queryError("query_schema_not_allowed")
+	}
+	return columns, nil
+}
+
 func (s *querySpec) verifyColumnTypes(rows *sql.Rows, t table) error {
 	columns, err := readQueryColumns(rows, s.mysql)
 	if err != nil {
@@ -1156,7 +1238,7 @@ func (s *querySpec) verifyColumnTypes(rows *sql.Rows, t table) error {
 	return nil
 }
 
-func (s *querySpec) run(ctx context.Context, tx *sql.Tx) (*QueryResult, error) {
+func (s *querySpec) run(ctx context.Context, tx *sql.Tx) (*datasource.QueryResult, error) {
 	stmt, explain := "SET LOCAL statement_timeout = '2500ms'", "EXPLAIN (FORMAT JSON) "
 	if s.mysql {
 		stmt, explain = "SET SESSION max_execution_time = 2500", "EXPLAIN FORMAT=JSON "
@@ -1362,12 +1444,12 @@ func (c *queryCell) Scan(src any) error {
 	return nil
 }
 
-func (s *querySpec) collect(ctx context.Context, rows *sql.Rows) (*QueryResult, error) {
+func (s *querySpec) collect(ctx context.Context, rows *sql.Rows) (*datasource.QueryResult, error) {
 	names, err := rows.Columns()
 	if err != nil || !slices.Equal(names, s.labels) {
 		return nil, queryFailure(ctx, err, "query_result_not_allowed")
 	}
-	result := &QueryResult{SQL: s.text, Columns: names, Rows: make([][]any, 0), Scope: make([]string, 0)}
+	result := &datasource.QueryResult{SQL: s.text, Columns: names, Rows: make([][]any, 0), Scope: make([]string, 0)}
 	for _, b := range s.bindings {
 		if label := b.table.label(); !slices.Contains(result.Scope, label) {
 			result.Scope = append(result.Scope, label)

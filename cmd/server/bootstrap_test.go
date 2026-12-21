@@ -109,7 +109,7 @@ func seedTestConfig() *config.Config {
 			Enabled:  true,
 			Username: "admin",
 			Email:    "admin@advantech.com.cn",
-			Password: "@dmin123",
+			Password: "Advantech@123",
 		},
 	}
 }
@@ -127,7 +127,7 @@ func TestSeedBootstrapAdminCreatesUser(t *testing.T) {
 		t.Fatalf("Register called %d times, want 1", svc.registerCalls)
 	}
 	req := svc.registerReq
-	if req.Username != "admin" || req.Email != "admin@advantech.com.cn" || req.Password != "@dmin123" {
+	if req.Username != "admin" || req.Email != "admin@advantech.com.cn" || req.Password != "Advantech@123" {
 		t.Fatalf("unexpected register request: %+v", req)
 	}
 	if req.TenantProvisioning != types.TenantProvisioningTenantless {

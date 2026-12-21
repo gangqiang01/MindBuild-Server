@@ -440,6 +440,9 @@ generated columns are not supplied to the SQL generator. `SELECT *` expands
 only the supported, readable, non-sensitive columns; explicitly referencing an
 excluded field is rejected, not silently removed from the submitted query.
 This query-specific filtering does not change the sync field picker or mappings.
+PostgreSQL catalog inspection tolerates the absence of `pg_attribute.attgenerated`
+on pre-12 servers; on newer servers, generated columns remain excluded. Schema
+discovery and the execution-time catalog recheck share this compatibility logic.
 
 Operational limits are intentionally conservative: row sync is bounded to 10,000
 active rows and 20,000 pending identities per source; failures retry by rescanning,

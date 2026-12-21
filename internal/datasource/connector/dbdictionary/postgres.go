@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net/netip"
 	"time"
 
@@ -108,10 +109,18 @@ func openPostgres(ctx context.Context, e endpoint, password string) (catalog, er
 		queryColumns: func(ctx context.Context, t table) ([]column, error) {
 			rows, err := conn.Query(ctx, postgresQueryColumns, t.Schema, t.Name)
 			if err != nil {
-				return nil, errors.New("PostgreSQL query catalog inspection failed")
+				return nil, fmt.Errorf("PostgreSQL query catalog inspection failed: %w", err)
 			}
 			defer rows.Close()
 			return readQueryColumns(rows, false)
+		},
+		columnTypes: func(ctx context.Context, t table) ([]column, error) {
+			rows, err := conn.Query(ctx, postgresQueryColumns, t.Schema, t.Name)
+			if err != nil {
+				return nil, fmt.Errorf("PostgreSQL query catalog inspection failed: %w", err)
+			}
+			defer rows.Close()
+			return readAllQueryColumns(rows, false)
 		},
 		close: func() { closeConnection(conn) },
 	}, nil

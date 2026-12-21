@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/common"
-	"github.com/Tencent/WeKnora/internal/datasource/connector/dbdictionary"
+	"github.com/Tencent/WeKnora/internal/datasource"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -55,7 +55,7 @@ func (s *DatabaseAccess) AnswerDatabaseQuestion(ctx context.Context, kbIDs []str
 	if err != nil {
 		return nil, fmt.Errorf("execute read-only database query: %w", err)
 	}
-	query, ok := result.(*dbdictionary.QueryResult)
+	query, ok := result.(*datasource.QueryResult)
 	if !ok || query == nil {
 		return nil, errors.New("database query returned an invalid result")
 	}

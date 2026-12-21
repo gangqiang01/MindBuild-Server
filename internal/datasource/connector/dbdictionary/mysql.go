@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -48,10 +49,18 @@ func openMySQL(ctx context.Context, e endpoint, password string) (catalog, error
 		queryColumns: func(ctx context.Context, t table) ([]column, error) {
 			rows, err := tx.QueryContext(ctx, mysqlQueryColumns, t.Schema, t.Name, t.Schema, t.Name)
 			if err != nil {
-				return nil, errors.New("MySQL query catalog inspection failed")
+				return nil, fmt.Errorf("MySQL query catalog inspection failed: %w", err)
 			}
 			defer rows.Close()
 			return readQueryColumns(rows, true)
+		},
+		columnTypes: func(ctx context.Context, t table) ([]column, error) {
+			rows, err := tx.QueryContext(ctx, mysqlQueryColumns, t.Schema, t.Name, t.Schema, t.Name)
+			if err != nil {
+				return nil, fmt.Errorf("MySQL query catalog inspection failed: %w", err)
+			}
+			defer rows.Close()
+			return readAllQueryColumns(rows, true)
 		},
 		close: func() { _ = tx.Rollback(); _ = db.Close() },
 	}, nil

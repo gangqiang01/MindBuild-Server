@@ -125,7 +125,7 @@ func (s *DatabaseAccess) HasQueryableDatabaseSource(ctx context.Context, kbIDs [
 	return false
 }
 
-func (s *DatabaseAccess) source(ctx context.Context, id string) (*types.DataSource, *types.DataSourceConfig, *dbdictionary.Connector, types.TenantRole, error) {
+func (s *DatabaseAccess) source(ctx context.Context, id string) (*types.DataSource, *types.DataSourceConfig, datasource.QueryableConnector, types.TenantRole, error) {
 	caller := types.CallerFromContext(ctx)
 	principal, ok := types.PrincipalFromContext(ctx)
 	if !ok || principal.Type != types.PrincipalWebUser || caller.UserID == "" || principal.ID != caller.UserID || caller.TenantID == 0 {
@@ -157,7 +157,7 @@ func (s *DatabaseAccess) source(ctx context.Context, id string) (*types.DataSour
 	if err != nil {
 		return nil, nil, nil, "", errors.New("database connector is unavailable")
 	}
-	conn, ok := raw.(*dbdictionary.Connector)
+	conn, ok := raw.(datasource.QueryableConnector)
 	if !ok {
 		return nil, nil, nil, "", errors.New("database connector is unavailable")
 	}
@@ -199,7 +199,11 @@ func (s *DatabaseAccess) PreviewDatabaseRows(ctx context.Context, sourceID strin
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	preview, previewErr := conn.PreviewRows(queryCtx, cfg)
+	previewer, ok := conn.(datasource.RowPreviewConnector)
+	if !ok {
+		return nil, errors.New("row preview is not supported by this database connector")
+	}
+	preview, previewErr := previewer.PreviewRows(queryCtx, cfg)
 	outcome := types.AuditOutcomeSuccess
 	count := 0
 	if previewErr != nil {
@@ -267,7 +271,7 @@ func (s *DatabaseAccess) GenerateDatabaseSQL(ctx context.Context, sourceID, ques
 }
 
 func (s *DatabaseAccess) generateSQLDraft(ctx context.Context, ds *types.DataSource, cfg *types.DataSourceConfig,
-	conn *dbdictionary.Connector, question string,
+	conn datasource.QueryableConnector, question string,
 ) (*DatabaseSQLDraft, error) {
 	if s.models == nil {
 		return nil, errors.New("SQL generation model service is unavailable")
