@@ -46,6 +46,14 @@ func openMySQL(ctx context.Context, e endpoint, password string) (catalog, error
 			return discoverMySQLTables(ctx, tx, e.Database)
 		},
 		columns: func(ctx context.Context, t table) ([]column, error) { return loadMySQLColumns(ctx, tx, t) },
+		foreignKeys: func(ctx context.Context) ([]relationship, error) {
+			rows, err := tx.QueryContext(ctx, mysqlForeignKeys)
+			if err != nil {
+				return nil, fmt.Errorf("MySQL foreign key inspection failed: %w", err)
+			}
+			defer rows.Close()
+			return readForeignKeys(rows)
+		},
 		queryColumns: func(ctx context.Context, t table) ([]column, error) {
 			rows, err := tx.QueryContext(ctx, mysqlQueryColumns, t.Schema, t.Name, t.Schema, t.Name)
 			if err != nil {
@@ -72,7 +80,7 @@ func discoverMySQLTables(ctx context.Context, tx *sql.Tx, database string) ([]ta
 	if mysqlSystemSchemas[strings.ToLower(database)] {
 		return nil, errors.New("MySQL system databases cannot be knowledge sources")
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME
+	rows, err := tx.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
 		FROM information_schema.COLUMNS
 		WHERE TABLE_SCHEMA = DATABASE() AND FIND_IN_SET('select', PRIVILEGES) > 0
 		ORDER BY TABLE_NAME, ORDINAL_POSITION`)
@@ -83,8 +91,8 @@ func discoverMySQLTables(ctx context.Context, tx *sql.Tx, database string) ([]ta
 	var tables []table
 	index := map[string]int{}
 	for rows.Next() {
-		var name, column string
-		if err := rows.Scan(&name, &column); err != nil {
+		var name, column, kind string
+		if err := rows.Scan(&name, &column, &kind); err != nil {
 			return nil, errors.New("MySQL catalog scan failed")
 		}
 		pos, ok := index[name]
@@ -92,7 +100,7 @@ func discoverMySQLTables(ctx context.Context, tx *sql.Tx, database string) ([]ta
 			if len(tables) >= maxDiscoveredTables {
 				return nil, errors.New("database schema exceeds the supported table limit")
 			}
-			tables = append(tables, table{Schema: database, Name: name})
+			tables = append(tables, table{Schema: database, Name: name, ColumnTypes: map[string]string{}})
 			pos = len(tables) - 1
 			index[name] = pos
 		}
@@ -100,6 +108,7 @@ func discoverMySQLTables(ctx context.Context, tx *sql.Tx, database string) ([]ta
 			continue
 		}
 		tables[pos].Columns = append(tables[pos].Columns, column)
+		tables[pos].ColumnTypes[column] = kind
 	}
 	if err := rows.Err(); err != nil {
 		return nil, errors.New("MySQL catalog read did not complete")

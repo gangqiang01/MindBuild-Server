@@ -55,16 +55,19 @@ func (r queryRef) ref() columnRef {
 	return columnRef{Schema: r.binding.table.Schema, Table: r.binding.table.Name, Column: r.name}
 }
 
+func (r queryRef) jsonKeys() []string { return r.binding.table.JSONKeys[r.name] }
+
 type querySpec struct {
-	mysql    bool
-	endpoint endpoint
-	bindings []*queryBinding
-	refs     map[columnRef]bool
-	labels   []string
-	budget   int
-	limit    int
-	capped   bool
-	text     string
+	mysql       bool
+	endpoint    endpoint
+	bindings    []*queryBinding
+	refs        map[columnRef]bool
+	labels      []string
+	budget      int
+	limit       int
+	capped      bool
+	text        string
+	jsonColumns map[string][]string
 }
 
 func (s *querySpec) ident(name string) string {
@@ -171,7 +174,8 @@ func (s *querySpec) col(r queryRef) string {
 }
 
 func (s *querySpec) join(left, right queryRef, added *queryBinding) (string, error) {
-	if left.binding == right.binding || (left.binding != added && right.binding != added) {
+	if left.binding == right.binding || (left.binding != added && right.binding != added) ||
+		len(left.jsonKeys()) > 0 || len(right.jsonKeys()) > 0 {
 		return "", queryError("join_not_allowed")
 	}
 	a, b := left.ref(), right.ref()
@@ -206,6 +210,17 @@ func (s *querySpec) target(expr, name, defaultName string) (string, error) {
 	return s.label(expr, name)
 }
 
+func (s *querySpec) projection(r queryRef, name string) (string, error) {
+	text, err := s.target(s.col(r), name, r.name)
+	if err == nil && len(r.jsonKeys()) > 0 {
+		if s.jsonColumns == nil {
+			s.jsonColumns = map[string][]string{}
+		}
+		s.jsonColumns[s.labels[len(s.labels)-1]] = r.jsonKeys()
+	}
+	return text, err
+}
+
 func (s *querySpec) star(qualifier []string) ([]string, error) {
 	if len(qualifier) > 2 {
 		return nil, queryError("unsupported_query")
@@ -229,7 +244,7 @@ func (s *querySpec) star(qualifier []string) ([]string, error) {
 					break
 				}
 			}
-			expr, err := s.label(s.col(r), label)
+			expr, err := s.projection(r, label)
 			if err != nil {
 				return nil, err
 			}
@@ -372,6 +387,9 @@ func (s *querySpec) pgExpr(n *pg.Node, depth int) (string, error) {
 		r, err := s.pgRef(n)
 		if err != nil {
 			return "", err
+		}
+		if len(r.jsonKeys()) > 0 {
+			return "", queryError("unsupported_query")
 		}
 		return s.col(r), nil
 	case n.GetAConst() != nil:
@@ -545,19 +563,30 @@ func (s *querySpec) pgSelect(text string) error {
 			targets = append(targets, items...)
 			continue
 		}
+		if t.Val.GetColumnRef() != nil {
+			r, err := s.pgRef(t.Val)
+			if err != nil {
+				return err
+			}
+			target, err := s.projection(r, t.Name)
+			if err != nil {
+				return err
+			}
+			targets = append(targets, target)
+			continue
+		}
 		expr, err := s.pgExpr(t.Val, 0)
 		if err != nil {
 			return err
 		}
-		defaultName := ""
-		if len(fields) > 0 {
-			defaultName = fields[len(fields)-1].GetString_().GetSval()
-		}
-		target, err := s.target(expr, t.Name, defaultName)
+		target, err := s.target(expr, t.Name, "")
 		if err != nil {
 			return err
 		}
 		targets = append(targets, target)
+	}
+	if len(q.DistinctClause) > 0 && len(s.jsonColumns) > 0 {
+		return queryError("unsupported_query")
 	}
 	sqlText := prefix + strings.Join(targets, ", ") + " FROM " + from
 	if q.WhereClause != nil {
@@ -574,6 +603,9 @@ func (s *querySpec) pgSelect(text string) error {
 			r, err := s.pgRef(node)
 			if err != nil {
 				return err
+			}
+			if len(r.jsonKeys()) > 0 {
+				return queryError("unsupported_query")
 			}
 			group = append(group, s.col(r))
 		}
@@ -604,6 +636,9 @@ func (s *querySpec) pgSelect(text string) error {
 			}
 			fields := queryNames(sort.Node.GetColumnRef().GetFields())
 			if len(fields) == 1 && slices.Contains(s.labels, fields[0]) {
+				if len(s.jsonColumns[fields[0]]) > 0 {
+					return queryError("unsupported_query")
+				}
 				order = append(order, s.ident(fields[0])+suffix)
 				continue
 			}
@@ -718,6 +753,9 @@ func (s *querySpec) mysqlExpr(n my.ExprNode, depth int) (string, error) {
 		r, err := s.mysqlRef(x)
 		if err != nil {
 			return "", err
+		}
+		if len(r.jsonKeys()) > 0 {
+			return "", queryError("unsupported_query")
 		}
 		return s.col(r), nil
 	case *myvalue.ValueExpr:
@@ -858,15 +896,23 @@ func (s *querySpec) mysqlSelect(text string) error {
 			}
 			targets = append(targets, items...)
 		} else {
+			if _, ok := t.Expr.(*my.ColumnNameExpr); ok {
+				r, err := s.mysqlRef(t.Expr)
+				if err != nil {
+					return err
+				}
+				part, err := s.projection(r, t.AsName.O)
+				if err != nil {
+					return err
+				}
+				targets = append(targets, part)
+				continue
+			}
 			expr, err := s.mysqlExpr(t.Expr, 0)
 			if err != nil {
 				return err
 			}
-			defaultName := ""
-			if col, ok := t.Expr.(*my.ColumnNameExpr); ok && col.Name != nil {
-				defaultName = col.Name.Name.O
-			}
-			part, err := s.target(expr, t.AsName.O, defaultName)
+			part, err := s.target(expr, t.AsName.O, "")
 			if err != nil {
 				return err
 			}
@@ -875,6 +921,9 @@ func (s *querySpec) mysqlSelect(text string) error {
 	}
 	sqlText := "SELECT "
 	if q.Distinct {
+		if len(s.jsonColumns) > 0 {
+			return queryError("unsupported_query")
+		}
 		sqlText += "DISTINCT "
 	}
 	sqlText += strings.Join(targets, ", ") + " FROM " + from
@@ -898,6 +947,9 @@ func (s *querySpec) mysqlSelect(text string) error {
 			if err != nil {
 				return err
 			}
+			if len(r.jsonKeys()) > 0 {
+				return queryError("unsupported_query")
+			}
 			group = append(group, s.col(r))
 		}
 		sqlText += " GROUP BY " + strings.Join(group, ", ")
@@ -918,6 +970,9 @@ func (s *querySpec) mysqlSelect(text string) error {
 			}
 			if c, ok := o.Expr.(*my.ColumnNameExpr); ok && c.Name != nil && c.Name.Schema.O == "" &&
 				c.Name.Table.O == "" && slices.Contains(s.labels, c.Name.Name.O) {
+				if len(s.jsonColumns[c.Name.Name.O]) > 0 {
+					return queryError("unsupported_query")
+				}
 				order = append(order, s.ident(c.Name.Name.O)+suffix)
 				continue
 			}
@@ -1002,11 +1057,13 @@ func (c *Connector) prepareQuery(ctx context.Context, cfg *types.DataSourceConfi
 		return nil, endpoint{}, "", queryError("query_not_allowed")
 	}
 	queryMappings := map[string]QueryMapping{}
+	var relationships []relationship
 	if !types.IsDatabaseDictionary(c.kind) {
 		if settings, sErr := parseRowSettings(cfg); sErr == nil {
 			for _, mapping := range settings.QueryMappings {
 				queryMappings[mapping.ResourceID] = mapping
 			}
+			relationships = settings.Relationships
 		}
 	}
 	introspectCtx, cancelIntrospect := context.WithTimeout(ctx, 15*time.Second)
@@ -1015,6 +1072,7 @@ func (c *Connector) prepareQuery(ctx context.Context, cfg *types.DataSourceConfi
 	if err != nil {
 		return nil, endpoint{}, "", queryError("query_not_allowed")
 	}
+	e = c.attachRelationships(e, relationships)
 	spec, err := prepareDictionaryQuery(c.isMySQL(), e, sqlText)
 	if err != nil {
 		return nil, endpoint{}, "", err
@@ -1071,21 +1129,11 @@ func (c *Connector) selectedQueryTables(ctx context.Context, e endpoint, passwor
 				kinds[col.Name] = col.Type
 			}
 		}
-		readable := make([]string, 0, len(t.Columns))
-		t.ColumnTypes = make(map[string]string)
-		for _, name := range t.Columns {
-			if kind, ok := kinds[name]; ok {
-				readable = append(readable, name)
-				t.ColumnTypes[name] = kind
+		if mapping, ok := queryMappings[c.resourcePrefix+t.label()]; ok && (len(mapping.Fields) > 0 || len(mapping.JSONKeys) > 0) {
+			if conn.columnTypes == nil {
+				return e, errors.New("database JSON column metadata is unavailable")
 			}
-		}
-		t.Columns = readable
-		if mapping, ok := queryMappings[c.resourcePrefix+t.label()]; ok && len(mapping.Fields) > 0 && conn.columnTypes != nil {
-			// Validate virtual field source columns against the live catalog
-			// (unfiltered, so JSON/JSONB columns are visible) and attach the
-			// valid ones. A source column that is missing or not JSON/JSONB is
-			// a configuration error surfaced here as a clear error rather than
-			// a confusing read-only execution failure at query time.
+			// JSON sources must be readable, non-generated catalog columns.
 			all, err := conn.columnTypes(ctx, *t)
 			if err != nil {
 				return e, err
@@ -1097,6 +1145,16 @@ func (c *Connector) selectedQueryTables(ctx context.Context, e endpoint, passwor
 			physical := make(map[string]bool, len(t.Columns))
 			for _, name := range t.Columns {
 				physical[name] = true
+			}
+			for name, keys := range mapping.JSONKeys {
+				if !physical[name] || !rowJsonType(types[name]) {
+					return e, fmt.Errorf("JSON result column %q must be a readable JSON/JSONB column", name)
+				}
+				kinds[name] = types[name]
+				if t.JSONKeys == nil {
+					t.JSONKeys = map[string][]string{}
+				}
+				t.JSONKeys[name] = keys
 			}
 			fields := make([]VirtualField, 0, len(mapping.Fields))
 			for _, vf := range mapping.Fields {
@@ -1116,6 +1174,15 @@ func (c *Connector) selectedQueryTables(ctx context.Context, e endpoint, passwor
 				t.VirtualFields = fields
 			}
 		}
+		readable := make([]string, 0, len(t.Columns))
+		t.ColumnTypes = make(map[string]string)
+		for _, name := range t.Columns {
+			if kind, ok := kinds[name]; ok {
+				readable = append(readable, name)
+				t.ColumnTypes[name] = kind
+			}
+		}
+		t.Columns = readable
 	}
 	return e, nil
 }
@@ -1169,6 +1236,10 @@ type queryColumnRows interface {
 }
 
 func readQueryColumns(rows queryColumnRows, mysql bool) ([]column, error) {
+	return readQueryColumnsWithJSON(rows, mysql, nil)
+}
+
+func readQueryColumnsWithJSON(rows queryColumnRows, mysql bool, jsonKeys map[string][]string) ([]column, error) {
 	allowed := queryPostgresTypes
 	if mysql {
 		allowed = queryMySQLTypes
@@ -1181,7 +1252,7 @@ func readQueryColumns(rows queryColumnRows, mysql bool) ([]column, error) {
 		if n > 2000 || rows.Scan(&name, &typ, &extra) != nil {
 			return nil, queryError("query_schema_not_allowed")
 		}
-		if slices.Contains(allowed, typ) && ((!mysql && extra == "") ||
+		if (slices.Contains(allowed, typ) || rowJsonType(typ) && len(jsonKeys[name]) > 0) && ((!mysql && extra == "") ||
 			(mysql && !strings.Contains(strings.ToUpper(extra), "GENERATED"))) {
 			columns = append(columns, column{Name: name, Type: typ})
 		}
@@ -1196,11 +1267,8 @@ func readQueryColumns(rows queryColumnRows, mysql bool) ([]column, error) {
 }
 
 // readAllQueryColumns reads every catalog row returned by the query-columns
-// SQL without applying the scalar type whitelist. It is used only to validate
-// that a virtual field's source column exists and is JSON/JSONB; the returned
-// columns are never exposed as queryable scalar columns — those come from
-// readQueryColumns, which filters. Running the same SQL twice (once filtered,
-// once not) only happens for tables that carry virtual fields.
+// SQL without the scalar whitelist, but still excluding generated columns.
+// It validates configured JSON projections and virtual-field sources.
 func readAllQueryColumns(rows queryColumnRows, mysql bool) ([]column, error) {
 	n := 0
 	columns := make([]column, 0)
@@ -1210,7 +1278,9 @@ func readAllQueryColumns(rows queryColumnRows, mysql bool) ([]column, error) {
 		if n > 2000 || rows.Scan(&name, &typ, &extra) != nil {
 			return nil, queryError("query_schema_not_allowed")
 		}
-		columns = append(columns, column{Name: name, Type: typ})
+		if (!mysql && extra == "") || (mysql && !strings.Contains(strings.ToUpper(extra), "GENERATED")) {
+			columns = append(columns, column{Name: name, Type: typ})
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1222,12 +1292,15 @@ func readAllQueryColumns(rows queryColumnRows, mysql bool) ([]column, error) {
 }
 
 func (s *querySpec) verifyColumnTypes(rows *sql.Rows, t table) error {
-	columns, err := readQueryColumns(rows, s.mysql)
+	columns, err := readQueryColumnsWithJSON(rows, s.mysql, t.JSONKeys)
 	if err != nil {
 		return err
 	}
 	seen := make(map[columnRef]bool, len(columns))
 	for _, col := range columns {
+		if len(t.JSONKeys[col.Name]) > 0 && !rowJsonType(col.Type) {
+			return queryError("query_schema_not_allowed")
+		}
 		seen[columnRef{t.Schema, t.Name, col.Name}] = true
 	}
 	for ref := range s.refs {
@@ -1400,6 +1473,7 @@ func queryPlanAllowed(mysql bool, text string) bool {
 type queryCell struct {
 	value     any
 	truncated bool
+	jsonKeys  []string
 }
 
 func boundedQueryCell[T ~string | ~[]byte](cell *queryCell, v T) error {
@@ -1420,7 +1494,15 @@ func boundedQueryCell[T ~string | ~[]byte](cell *queryCell, v T) error {
 }
 
 func (c *queryCell) Scan(src any) error {
-	*c = queryCell{}
+	*c = queryCell{jsonKeys: c.jsonKeys}
+	if len(c.jsonKeys) > 0 && src != nil {
+		text, err := selectedJSONText(src, c.jsonKeys)
+		if err != nil || len(text) > maxQueryCell {
+			return queryError("query_result_not_allowed")
+		}
+		c.value = json.RawMessage(text)
+		return nil
+	}
 	switch v := src.(type) {
 	case nil:
 		return nil
@@ -1463,6 +1545,7 @@ func (s *querySpec) collect(ctx context.Context, rows *sql.Rows) (*datasource.Qu
 	cells := make([]queryCell, len(names))
 	dst := make([]any, len(names))
 	for i := range dst {
+		cells[i].jsonKeys = s.jsonColumns[names[i]]
 		dst[i] = &cells[i]
 	}
 	for rows.Next() {

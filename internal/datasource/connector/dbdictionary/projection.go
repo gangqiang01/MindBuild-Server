@@ -4,8 +4,205 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode/utf8"
 )
+
+func validateJSONKeys(selections map[string][]string, descriptions map[string]map[string]string, columns []string) error {
+	if len(selections) > 100 || len(descriptions) > 100 {
+		return errors.New("too many JSON field selections")
+	}
+	for column, keys := range selections {
+		if !slices.Contains(columns, column) || !identifier.MatchString(column) ||
+			sensitiveColumn.MatchString(column) || len(keys) == 0 || len(keys) > 100 {
+			return errors.New("JSON subfields require a mapped non-sensitive column and 1 to 100 keys")
+		}
+		if _, err := jsonSelectionTree(keys); err != nil {
+			return err
+		}
+	}
+	for column, meanings := range descriptions {
+		if len(meanings) > 100 {
+			return errors.New("too many JSON subfield descriptions")
+		}
+		for key, description := range meanings {
+			if !slices.Contains(selections[column], key) || len(description) > 1024 || !utf8.ValidString(description) ||
+				strings.Contains(description, "{{") || strings.Contains(description, "}}") {
+				return errors.New("invalid JSON subfield description")
+			}
+		}
+	}
+	return nil
+}
+
+type jsonSelectionNode struct {
+	leaf     bool
+	children map[string]*jsonSelectionNode
+}
+
+// Pointer segments name object keys only. Arrays are traversed without flattening.
+func jsonSelectionSegments(key string) ([]string, error) {
+	invalid := errors.New("JSON subfield keys must be unique non-sensitive identifiers or valid JSON pointer paths")
+	if key == "$" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(key, "/") {
+		if !virtualKeyPattern.MatchString(key) || sensitiveColumn.MatchString(key) {
+			return nil, invalid
+		}
+		return []string{key}, nil
+	}
+	if len(key) > 2048 || !utf8.ValidString(key) {
+		return nil, invalid
+	}
+	parts := strings.Split(key[1:], "/")
+	if len(parts) > 12 {
+		return nil, invalid
+	}
+	for i, part := range parts {
+		for p := 0; p < len(part); p++ {
+			if part[p] == '~' {
+				if p+1 == len(part) || (part[p+1] != '0' && part[p+1] != '1') {
+					return nil, invalid
+				}
+				p++
+			}
+		}
+		part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+		if len(part) > 256 || strings.ContainsAny(part, "\x00\r\n") || sensitiveColumn.MatchString(part) {
+			return nil, invalid
+		}
+		parts[i] = part
+	}
+	return parts, nil
+}
+
+func jsonSelectionTree(keys []string) (*jsonSelectionNode, error) {
+	root := &jsonSelectionNode{}
+	if len(keys) == 0 || len(keys) > 100 {
+		return nil, errors.New("JSON selections require 1 to 100 paths")
+	}
+	for _, key := range keys {
+		parts, err := jsonSelectionSegments(key)
+		if err != nil {
+			return nil, err
+		}
+		node := root
+		for _, part := range parts {
+			if node.leaf {
+				return nil, errors.New("JSON selection paths must not overlap")
+			}
+			if node.children == nil {
+				node.children = map[string]*jsonSelectionNode{}
+			}
+			if node.children[part] == nil {
+				node.children[part] = &jsonSelectionNode{}
+			}
+			node = node.children[part]
+		}
+		if node.leaf || len(node.children) > 0 {
+			return nil, errors.New("JSON selection paths must be unique and must not overlap")
+		}
+		node.leaf = true
+	}
+	return root, nil
+}
+
+// Keep array entries and nesting intact. RawMessage preserves numeric precision.
+func selectedJSONText(value any, keys []string) (string, error) {
+	if value == nil {
+		return "", nil
+	}
+	root, err := jsonSelectionTree(keys)
+	if err != nil {
+		return "", err
+	}
+	text, err := rowText(value)
+	if err != nil {
+		return "", err
+	}
+	raw := json.RawMessage(strings.TrimSpace(text))
+	if !json.Valid(raw) {
+		return "", errors.New("selected JSON field contains invalid JSON")
+	}
+	legacy := true
+	for _, key := range keys {
+		if key == "$" || strings.HasPrefix(key, "/") {
+			legacy = false
+		}
+	}
+	if legacy && raw[0] != '{' && raw[0] != '[' && string(raw) != "null" {
+		return "", errors.New("selected JSON field requires an object or an array of objects")
+	}
+	remaining := 10000
+	var project func(json.RawMessage, *jsonSelectionNode, int) (any, error)
+	project = func(raw json.RawMessage, node *jsonSelectionNode, depth int) (any, error) {
+		remaining--
+		if !legacy && (depth > 32 || remaining < 0) {
+			return nil, errors.New("selected JSON structure exceeds depth or node limits")
+		}
+		raw = json.RawMessage(strings.TrimSpace(string(raw)))
+		if string(raw) == "null" {
+			return raw, nil
+		}
+		switch raw[0] {
+		case '[':
+			if legacy && node.leaf {
+				return nil, errors.New("selected JSON subfield must be scalar; use pointer paths for nested values")
+			}
+			var entries []json.RawMessage
+			if err := json.Unmarshal(raw, &entries); err != nil {
+				return nil, errors.New("could not read selected JSON array")
+			}
+			out := make([]any, 0, len(entries))
+			for _, entry := range entries {
+				if legacy && strings.TrimSpace(string(entry))[0] != '{' {
+					return nil, errors.New("selected JSON field requires an object or an array of objects")
+				}
+				v, err := project(entry, node, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, v)
+			}
+			return out, nil
+		case '{':
+			if node.leaf {
+				return nil, errors.New("selected JSON structure changed: select explicit paths inside objects")
+			}
+			var object map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &object); err != nil {
+				return nil, errors.New("could not read selected JSON object")
+			}
+			out := map[string]any{}
+			for key, child := range node.children {
+				if raw, exists := object[key]; exists {
+					v, err := project(raw, child, depth+1)
+					if err != nil {
+						return nil, err
+					}
+					out[key] = v
+				}
+			}
+			return out, nil
+		default:
+			if !node.leaf {
+				return nil, errors.New("selected JSON structure changed: an object or array was expected")
+			}
+			return raw, nil
+		}
+	}
+	selected, err := project(raw, root, 0)
+	if err != nil {
+		return "", err
+	}
+	result, err := json.Marshal(selected)
+	if err != nil {
+		return "", errors.New("could not render selected JSON paths")
+	}
+	return rowText(string(result))
+}
 
 // ScalarType is the normalized output type of a virtual field. The SQL
 // generator and the read-only query path only ever see these scalar types;
@@ -25,7 +222,7 @@ const (
 
 // virtualKeyPattern restricts a JSON object key used in a path expression to
 // identifier-safe characters. This is the read-only safety boundary for the
-// key: it cannot break out of the string-literal (PostgreSQL '->>''key''') or
+// key: it cannot break out of the string-literal (PostgreSQL '->>”key”') or
 // JSON-path (MySQL '$.key') context in the generated SQL. No quotes,
 // backslashes, dots, or parentheses are allowed. Keys with other characters
 // (spaces, hyphens, nested paths) are deferred to Phase 3.
@@ -70,9 +267,7 @@ func validateVirtualField(f VirtualField, physical map[string]bool) error {
 	return nil
 }
 
-// rowJsonType reports whether a catalog type is JSON/JSONB. The sync path
-// (inspectRowColumns) uses it to admit a non-scalar column only when it is the
-// configured source of a virtual field.
+// rowJsonType recognizes JSON/JSONB sources for configured sync/query projections.
 func rowJsonType(kind string) bool {
 	switch strings.ToLower(kind) {
 	case "json", "jsonb":

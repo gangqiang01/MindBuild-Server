@@ -10,6 +10,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/common"
 	"github.com/Tencent/WeKnora/internal/datasource"
+	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -24,8 +25,12 @@ func (s *DatabaseAccess) AnswerDatabaseQuestion(ctx context.Context, kbIDs []str
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	sources, err := s.databaseSources(ctx, kbIDs)
-	if err != nil || len(sources) == 0 {
+	if err != nil {
 		return nil, err
+	}
+	if len(sources) == 0 {
+		logger.Info(ctx, "Database chat routing skipped: no active query-enabled sources in the selected knowledge scope")
+		return nil, nil
 	}
 	schemas := make([]json.RawMessage, 0, len(sources))
 	total := 0
@@ -87,9 +92,16 @@ func (s *DatabaseAccess) requestDatabaseChatPlan(ctx context.Context, modelID, q
 	thinking := false
 	response, err := model.Chat(types.WithLLMCallMetadata(ctx, "database_chat_plan", ""), []chat.Message{
 		{Role: "system", Content: databaseSQLRules + `
-Decide whether this question asks for live business records or statistics from the supplied sources.
+Choose the evidence source by the supplied live schema, not by whether the question sounds like an explanation.
+Business record lookups include entity attributes, product capabilities, supported devices/platforms/chipsets, compatibility, relationships, lists and statistics.
+These are database questions when the selected records can supply evidence, even when the answer is prose stored in description, detail or other text columns.
+For example, "Which devices does this product support?" is a product-record lookup when a product table contains descriptions or compatibility fields.
+The requested concept need not have its own table or an identically named column: select the relevant record's available text/attribute fields for the answer.
+Prefer these live records over imported documents for related business-data questions; do not require counts, real-time wording, or an explicit SQL request.
+Use document retrieval for document-specific instructions/explanations or questions unrelated to the supplied business schema, not merely because the requested attribute is textual.
+If the question contains both original wording and a context-resolved rewrite, preserve entity names from the original wording, including spelling and spacing. Use the rewrite only to resolve conversational references, never to rename an entity.
 For a related business-data question, return {"use_database":true,"data_source_id":"<supplied ID>","sql":"<SELECT>"}.
-For document explanations, greetings or unrelated questions, return {"use_database":false,"data_source_id":"","sql":""}.
+For a document-specific question, greeting or unrelated question, return {"use_database":false,"data_source_id":"","sql":""}.
 Do not treat missing imported documents as missing database data. Database-only sources are queried live.
 If a related business question cannot be answered with supported SQL, keep use_database true and sql empty.
 Never choose an ID outside the supplied sources. Return only JSON.`},
@@ -110,6 +122,7 @@ Never choose an ID outside the supplied sources. Return only JSON.`},
 		if plan.SQL != "" || plan.SourceID != "" {
 			return nil, errors.New("database query planning returned an inconsistent decision")
 		}
+		logger.Infof(ctx, "Database chat route selected: documents (candidate_sources=%d)", len(sources))
 		return nil, nil
 	}
 	var selected *databaseSourceRef
@@ -122,5 +135,6 @@ Never choose an ID outside the supplied sources. Return only JSON.`},
 	if selected == nil || plan.SQL == "" {
 		return nil, errors.New("could not plan a supported query in the authorized database scope; clarify the question")
 	}
+	logger.Infof(ctx, "Database chat route selected: database (source_id=%s)", selected.ID)
 	return &plan, nil
 }

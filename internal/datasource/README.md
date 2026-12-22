@@ -261,6 +261,16 @@ descriptions and `column_enums`, stored under `config.settings.query_mappings`
 and exposed in the live query schema so the model generating read-only SQL can
 interpret business meanings and code values.
 
+Entering the field/semantics step reads the live catalog again; **Refresh table
+schema** also reloads it without saving configuration or restarting sync.
+Existing columns retain their meanings and selections. New columns appear but
+are not automatically selected for document sync. Deleted columns lose their
+field, enum and JSON-selection settings; generated templates are updated.
+Removed key/update/deletion columns are cleared and invalid relationship
+endpoints require reselection. Custom templates are preserved for explicit
+review. A warning requests review before saving changes. Failed refreshes report
+the error and leave the last successfully loaded schema and edits intact.
+
 Selected fields can optionally define `column_enums`, mapping each raw database
 value to a business meaning, for example
 `"column_enums":{"status":[{"value":"0","label":"Failed"},{"value":"1","label":"In progress"}]}`.
@@ -268,6 +278,37 @@ The synced body shows both the raw value and its matching label; unmatched and
 NULL values are unchanged. Authorized query schemas expose these mappings so
 agents can interpret values; SQL results themselves remain unmodified. An enum
 change takes effect in copies on the next successful reconciliation or full sync.
+
+For JSON/JSONB sync columns, select explicit paths in the field editor and add
+optional business meanings. The shared JSON editor accepts a redacted sample
+for local structure analysis and filtered preview; it never uploads that sample
+or reads database values. The API stores the selected paths as
+`"json_keys":{"details":["/profile/city","/items/code","/labels"]}` and
+`"json_key_descriptions":{"details":{"/items/code":"Item code"}}`
+inside the row mapping. The column must be referenced by that mapping and have
+an actual JSON/JSONB database type. Paths must be unique, non-overlapping and
+non-sensitive (1–100 per column, up to 12 segments). Descriptions follow the
+existing 1024-byte field limit.
+Resource discovery supplies `metadata.column_types` without reading business
+rows or issuing per-table type queries.
+
+Objects, object arrays, nested structures and scalar arrays retain only approved
+paths. Array nesting, item grouping, positions and null entries are preserved.
+Unselected keys are omitted from both document text and metadata; large numbers
+retain precision.
+Missing keys are omitted, SQL NULL renders empty, and JSON null is retained.
+Malformed JSON and incompatible selected structures fail explicitly. Legacy
+top-level identifier keys remain supported with their original object/scalar
+restrictions; use explicit pointer paths for nested values and scalar arrays.
+A JSON column without selected paths cannot be emitted directly,
+including as metadata; existing scalar virtual-field projections remain supported.
+This sync-only selection does not authorize JSON expressions in live SQL.
+Selecting a JSON column or describing its shape in `column_descriptions` does
+not authorize its content. A sync mapping must also include explicit `json_keys`
+for that column. The editor checks this before preview, navigation and final
+save, returning to the affected table/field; the backend independently rejects
+missing JSON paths with a configuration-specific error. Configure query paths
+separately in `query_mappings` if the same column is needed in Text2SQL.
 
 Automatic sensitive-name detection is not a manual sensitivity classification
 system. Administrators cannot yet add or override sensitive labels, and changing
@@ -325,6 +366,52 @@ These settings describe already authorized, supported columns; they do not
 grant table/column access. Query-specific meanings override matching legacy sync
 meanings, with legacy descriptions retained when no query override exists.
 Changing query semantics alone does not force sync reconciliation.
+
+The database editor separates **Connection**, **Select tables**,
+**Fields and semantics**, and the final sync strategy/confirmation step.
+Choose independent query/sync table scopes first. The next step configures one
+table at a time, with separate semantic, sync-field and relationship tabs.
+Fields can be searched by name or meaning and are paginated in groups of 10;
+enum editors expand on demand. Existing custom sync templates remain unchanged
+unless explicitly replaced.
+The per-table **Current table usage** selector can mark a many-to-many junction
+table as **Query / JOIN only**, even while other tables synchronize documents.
+Such a table retains its query semantics and approved relationships but has no
+sync mapping and requires no primary key. Document synchronization still requires
+a single-column primary key; this does not add composite-key synchronization.
+Choosing query-only for the last sync table disables sync for the source, clears
+its schedule on save, and does not start a sync.
+
+#### Text2SQL table relationships
+
+For row sources, resource discovery includes `metadata.foreign_keys` suggestions
+from readable PostgreSQL/MySQL single-column foreign keys. Only endpoints and
+columns visible to the connection are exposed, with sensitive identifiers
+excluded. MySQL suggestions stay within the configured database. Composite
+foreign keys are not imported as independent column pairs: partial composite
+joins could produce incorrect business results.
+
+In the relationship tab, import the discovered suggestions or manually add
+business relationships, review them, and save. Discovery alone does not authorize
+a JOIN. Saved `settings.relationships` contain `from`/`to` objects with
+`schema`, `table`, `column`, plus an optional business `description`:
+
+```json
+{
+  "from": {"schema": "ai", "table": "tickets", "column": "customer_id"},
+  "to": {"schema": "ai", "table": "customers", "column": "id"},
+  "description": "Customer who opened the ticket"
+}
+```
+
+Both tables must be in the source's query scope. At most 100 relationships are
+accepted; incomplete, duplicate (including reversed) and sensitive endpoints are
+rejected. The UI shows five relationships per page and removes relationships
+when their tables leave the query scope. Descriptions are untrusted model context,
+not SQL expressions. Generated INNER/LEFT JOINs must use approved equality
+relationships and still pass the live catalog, parser and read-only checks.
+Many-to-many queries use two relationships through a selected junction table.
+Catalog discovery is bounded to 1000 foreign keys and reports errors explicitly.
 
 MySQL resource IDs start with `mysqlrow:` and include the selected database as the
 schema portion. Templates use direct `{{.column}}` interpolation, not SQL; template
@@ -412,6 +499,16 @@ transaction and query budgets; a generated draft is not an approval or a bypass.
 
 ### Text2SQL in ordinary knowledge-base chat
 
+This includes custom agents running in **quick-answer** mode; selecting an agent
+does not require enabling tool-driven Agent mode for Text2SQL. Product attributes,
+supported devices/platforms and compatibility are business-record lookups when
+the authorized schema has relevant fields, including prose in descriptions or
+other text columns. A separate device table or an explicit SQL request is not
+required. Document-specific explanations and unrelated questions still use
+document retrieval. Both the original question and any contextual rewrite reach
+the database planner; entity names in the original take precedence so query
+rewriting cannot silently insert spaces into a product identifier.
+
 Ordinary web chat also discovers active, query-enabled database sources in the
 selected whole knowledge bases, including sources with no synchronized documents.
 After question understanding, the selected chat model uses live filtered schemas
@@ -424,8 +521,9 @@ The answer displays the actual executed SQL before a summary grounded in returne
 rows, with empty results and truncation explicitly distinguished. A successful
 database route skips document retrieval rather than treating missing documents
 as missing business data. Planning/query errors are surfaced, not silently
-replaced with document answers. There is no automatic SQL repair or multi-source
-join in this flow. Generation and schema collection share a 90-second deadline;
+replaced with document answers. There is no automatic SQL repair or JOIN across
+separate data sources in this flow; approved relationships can join tables
+within one source. Generation and schema collection share a 90-second deadline;
 execution keeps its stricter query timeout.
 
 Automatic database access only applies to authenticated web users selecting
@@ -435,7 +533,7 @@ Agent tool allowlists are unchanged; Agent mode still requires `query_database`.
 
 Query schema discovery reports `columns` and `column_types` using the same
 catalog type/generated-column rules as execution. Binary fields (such as
-PostgreSQL `bytea` and MySQL BLOB), arrays, JSON, custom/unsupported types and
+PostgreSQL `bytea` and MySQL BLOB), arrays, unconfigured JSON, custom/unsupported types and
 generated columns are not supplied to the SQL generator. `SELECT *` expands
 only the supported, readable, non-sensitive columns; explicitly referencing an
 excluded field is rejected, not silently removed from the submitted query.
@@ -443,6 +541,80 @@ This query-specific filtering does not change the sync field picker or mappings.
 PostgreSQL catalog inspection tolerates the absence of `pg_attribute.attgenerated`
 on pre-12 servers; on newer servers, generated columns remain excluded. Schema
 discovery and the execution-time catalog recheck share this compatibility logic.
+
+#### Configurable JSON results in Text2SQL
+
+In **Fields and semantics → Query semantics**, enable **Allow Text-to-SQL to
+return this JSON column** for a JSON/JSONB column. Expand the local sample editor,
+paste a redacted JSON sample, and choose **Analyze structure**. Select permitted
+leaf paths in the structure tree, add business meanings, and use **Preview
+filtered sample locally**. Manual path entry also works without a sample.
+Analysis never selects or authorizes keys automatically.
+These query settings are independent of JSON document-sync selections and work
+with query-only tables without a primary key or sync mapping.
+
+Samples and previews are component-local, never uploaded or persisted, and are
+cleared when the editor closes. Only paths and descriptions are saved. Sample
+numbers beyond browser precision are rejected: replace them with string
+placeholders in the redacted sample, rather than silently rounding. Backend
+projection preserves the actual database JSON numeric representation.
+
+This is configuration-driven, not specific to products or devices. Each JSON
+column has its own permitted keys. The API stores these in
+`settings.query_mappings`; for example, an unrelated event table can use:
+
+```json
+{
+  "resource_id": "pgrow:ops.events",
+  "column_descriptions": {"measurements": "Recorded measurements", "attributes": "Event attributes"},
+  "json_keys": {"measurements": ["/metric", "/reading"], "attributes": ["/location/zone", "/labels"]},
+  "json_key_descriptions": {"measurements": {"/reading": "Measured value"}}
+}
+```
+
+The live query schema supplies these settings to the SQL generator. It can select
+`measurements` and `attributes` directly while filtering events by ordinary scalar
+columns. The server filters every returned object/array item to the configured
+keys, preserves array order and item grouping, and returns structured JSON (not
+an escaped JSON string). Unselected keys never reach the query result or chat
+context; SQL NULL/JSON null return null, missing keys are omitted, and empty
+arrays stay empty. Numeric precision is retained.
+
+Paths use JSON pointer escaping: `/profile/city` names nested object keys,
+`~1` represents `/`, and `~0` represents `~`. Keys can include Unicode or
+punctuation. Arrays are traversed automatically at every level, without indices,
+wildcards or flattening. For example, `/groups/members/code` preserves both
+array layers in `groups` and `members`. A terminal path may expose a scalar
+or nested arrays of scalars, never whole objects: select explicit child paths
+inside objects. `$` explicitly selects a root scalar or scalar array. Parent/
+child overlapping paths, equivalent duplicates and sensitive path segments
+are rejected. Existing identifier-only `json_keys` remain supported under
+their original stricter top-level scalar rules.
+
+Every row is processed from its current value, without caching a sample JSON
+shape. A configured column can contain an object in one row and an object array
+in another, or change between those shapes later. Scalar values, array length
+and item keys may vary without code changes. Missing permitted keys are omitted
+without dropping array positions; newly added, unapproved keys stay excluded
+until explicitly selected. Configure and describe new keys in the editor when
+they should become available to chat. A selected object changing to a scalar,
+or an approved scalar/array leaf changing to an object, fails explicitly instead
+of being flattened or exposing the object's unapproved keys.
+
+Only direct result projections (including result aliases and approved JOINs
+on other scalar columns) are supported. JSON columns cannot be predicates,
+JOIN endpoints, GROUP/HAVING/ORDER expressions, DISTINCT inputs or aggregate
+arguments; JSON operators, array expansion and arbitrary JSON functions remain
+rejected. Unconfigured JSON columns remain hidden. Generated, unreadable,
+missing or non-JSON columns cannot be enabled; execution rechecks the live
+catalog before returning business data.
+
+Existing time, plan-cost, row-count and result-size budgets still apply.
+JSON inputs are bounded by the 256 KiB row-value limit, and the filtered JSON cell
+must fit the existing 4096-byte cell limit. Local sample inspection and path-based
+projection are also bounded to 32 levels and 10,000 visited nodes. Invalid or
+incompatible structures and oversized JSON results fail explicitly rather than
+returning broken or silently truncated JSON.
 
 Operational limits are intentionally conservative: row sync is bounded to 10,000
 active rows and 20,000 pending identities per source; failures retry by rescanning,

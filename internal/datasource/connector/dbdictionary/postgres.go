@@ -46,10 +46,13 @@ func postgresConfig(e endpoint, password string) (*pgx.ConnConfig, error) {
 // SELECT, with columns ordered by their catalog position. System schemas and
 // ungranted columns are filtered inside the database, so introspection only
 // ever reveals what the account could already read.
-const postgresDiscoverTables = `SELECT n.nspname, c.relname, a.attname
+const postgresDiscoverTables = `SELECT n.nspname, c.relname, a.attname,
+	CASE WHEN nt.nspname = 'pg_catalog' THEN ty.typname::text ELSE 'custom' END
 	FROM pg_catalog.pg_namespace n
 	JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid
 	JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+	JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid
+	JOIN pg_catalog.pg_namespace nt ON nt.oid = ty.typnamespace
 	WHERE c.relkind IN ('r','p','v','m')
 	  AND a.attnum > 0 AND NOT a.attisdropped
 	  AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
@@ -57,13 +60,13 @@ const postgresDiscoverTables = `SELECT n.nspname, c.relname, a.attname
 	  AND has_column_privilege(c.oid, a.attnum, 'SELECT')
 	ORDER BY n.nspname, c.relname, a.attnum`
 
-func scanTables(rows pgx.Rows) ([]table, error) {
+func scanTables(rows queryColumnRows) ([]table, error) {
 	var tables []table
 	index := map[string]int{}
 	columnCount := map[string]int{}
 	for rows.Next() {
-		var schema, name, column string
-		if err := rows.Scan(&schema, &name, &column); err != nil {
+		var schema, name, column, kind string
+		if err := rows.Scan(&schema, &name, &column, &kind); err != nil {
 			return nil, errors.New("database catalog scan failed")
 		}
 		key := schema + "." + name
@@ -72,7 +75,7 @@ func scanTables(rows pgx.Rows) ([]table, error) {
 			if len(tables) >= maxDiscoveredTables {
 				return nil, errors.New("database schema exceeds the supported table limit")
 			}
-			tables = append(tables, table{Schema: schema, Name: name})
+			tables = append(tables, table{Schema: schema, Name: name, ColumnTypes: map[string]string{}})
 			pos = len(tables) - 1
 			index[key] = pos
 		}
@@ -81,6 +84,7 @@ func scanTables(rows pgx.Rows) ([]table, error) {
 		}
 		columnCount[key]++
 		tables[pos].Columns = append(tables[pos].Columns, column)
+		tables[pos].ColumnTypes[column] = kind
 	}
 	if err := rows.Err(); err != nil {
 		return nil, errors.New("database catalog read did not complete")
@@ -106,6 +110,14 @@ func openPostgres(ctx context.Context, e endpoint, password string) (catalog, er
 			return scanTables(rows)
 		},
 		columns: func(ctx context.Context, t table) ([]column, error) { return loadPostgresColumns(ctx, conn, t) },
+		foreignKeys: func(ctx context.Context) ([]relationship, error) {
+			rows, err := conn.Query(ctx, postgresForeignKeys)
+			if err != nil {
+				return nil, fmt.Errorf("PostgreSQL foreign key inspection failed: %w", err)
+			}
+			defer rows.Close()
+			return readForeignKeys(rows)
+		},
 		queryColumns: func(ctx context.Context, t table) ([]column, error) {
 			rows, err := conn.Query(ctx, postgresQueryColumns, t.Schema, t.Name)
 			if err != nil {

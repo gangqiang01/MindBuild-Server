@@ -84,7 +84,7 @@ func TestDatabaseQueryPluginScopeAndRouting(t *testing.T) {
 				return
 			}
 			require.Equal(t, []string{"kb"}, executor.kbIDs)
-			require.Equal(t, "List successful orders", executor.question)
+			require.Equal(t, "Original user question:\nAnd successful ones?\nContext-resolved rewrite:\nList successful orders", executor.question)
 			require.Equal(t, tc.result, cm.DatabaseQuery)
 			if tc.result != nil {
 				require.False(t, cm.NeedsRetrieval())
@@ -98,6 +98,33 @@ func TestDatabaseQueryPluginScopeAndRouting(t *testing.T) {
 			} else {
 				require.True(t, cm.NeedsRetrieval())
 				require.Len(t, cm.MergeResult, 1)
+			}
+		})
+	}
+}
+
+func TestDatabaseQueryPreservesOriginalProductName(t *testing.T) {
+	ctx := types.WithCaller(context.Background(), types.Caller{TenantID: 42, UserID: "user"})
+	ctx = types.WithPrincipal(ctx, types.Principal{Type: types.PrincipalWebUser, ID: "user"})
+	for _, rewrite := range []string{"Vision Studio产品支持哪些设备", "visionStudio这个产品支持哪些设备", ""} {
+		t.Run(rewrite, func(t *testing.T) {
+			executor := &databaseQuestionFixture{}
+			cm := &types.ChatManage{
+				PipelineRequest: types.PipelineRequest{
+					Query: "visionStudio这个产品支持哪些设备",
+					SearchTargets: types.SearchTargets{{
+						Type: types.SearchTargetTypeKnowledgeBase, KnowledgeBaseID: "kb", TenantID: 42,
+					}},
+				},
+				PipelineState: types.PipelineState{RewriteQuery: rewrite},
+			}
+			plugin := &PluginDatabaseQuery{executor: executor}
+			require.Nil(t, plugin.OnEvent(ctx, types.DATABASE_QUERY, cm, func() *PluginError { return nil }))
+			require.Contains(t, executor.question, "visionStudio这个产品支持哪些设备")
+			if rewrite == "" || rewrite == cm.Query {
+				require.Equal(t, cm.Query, executor.question)
+			} else {
+				require.Contains(t, executor.question, "Context-resolved rewrite:\n"+rewrite)
 			}
 		})
 	}

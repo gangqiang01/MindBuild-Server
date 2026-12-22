@@ -27,17 +27,19 @@ const rowPreviewLimit = 20
 
 // RowMapping deliberately has no SQL expressions, joins, or attachment settings.
 type RowMapping struct {
-	ResourceID         string                  `json:"resource_id"`
-	PrimaryKey         string                  `json:"primary_key"`
-	UpdatedAt          string                  `json:"updated_at,omitempty"`
-	DeletedColumn      string                  `json:"deleted_column,omitempty"`
-	TitleTemplate      string                  `json:"title_template"`
-	BodyTemplate       string                  `json:"body_template"`
-	MetadataColumns    []string                `json:"metadata_columns,omitempty"`
-	SelectedColumns    []string                `json:"selected_columns,omitempty"`
-	ColumnDescriptions map[string]string       `json:"column_descriptions,omitempty"`
-	ColumnEnums        map[string][]ColumnEnum `json:"column_enums,omitempty"`
-	Fields             []VirtualField          `json:"fields,omitempty"`
+	ResourceID          string                       `json:"resource_id"`
+	PrimaryKey          string                       `json:"primary_key"`
+	UpdatedAt           string                       `json:"updated_at,omitempty"`
+	DeletedColumn       string                       `json:"deleted_column,omitempty"`
+	TitleTemplate       string                       `json:"title_template"`
+	BodyTemplate        string                       `json:"body_template"`
+	MetadataColumns     []string                     `json:"metadata_columns,omitempty"`
+	SelectedColumns     []string                     `json:"selected_columns,omitempty"`
+	ColumnDescriptions  map[string]string            `json:"column_descriptions,omitempty"`
+	ColumnEnums         map[string][]ColumnEnum      `json:"column_enums,omitempty"`
+	Fields              []VirtualField               `json:"fields,omitempty"`
+	JSONKeys            map[string][]string          `json:"json_keys,omitempty"`
+	JSONKeyDescriptions map[string]map[string]string `json:"json_key_descriptions,omitempty"`
 }
 
 type ColumnEnum struct {
@@ -46,11 +48,13 @@ type ColumnEnum struct {
 }
 
 type QueryMapping struct {
-	ResourceID         string                  `json:"resource_id"`
-	Description        string                  `json:"description,omitempty"`
-	ColumnDescriptions map[string]string       `json:"column_descriptions,omitempty"`
-	ColumnEnums        map[string][]ColumnEnum `json:"column_enums,omitempty"`
-	Fields             []VirtualField          `json:"fields,omitempty"`
+	ResourceID          string                       `json:"resource_id"`
+	Description         string                       `json:"description,omitempty"`
+	ColumnDescriptions  map[string]string            `json:"column_descriptions,omitempty"`
+	ColumnEnums         map[string][]ColumnEnum      `json:"column_enums,omitempty"`
+	Fields              []VirtualField               `json:"fields,omitempty"`
+	JSONKeys            map[string][]string          `json:"json_keys,omitempty"`
+	JSONKeyDescriptions map[string]map[string]string `json:"json_key_descriptions,omitempty"`
 }
 
 // RowSettings bounds an entire sync, not just a page. Hashes and identities live
@@ -66,6 +70,7 @@ type RowSettings struct {
 	QueryResourceIDs  []string       `json:"query_resource_ids,omitempty"`
 	SyncResourceIDs   []string       `json:"sync_resource_ids,omitempty"`
 	QueryMappings     []QueryMapping `json:"query_mappings,omitempty"`
+	Relationships     []relationship `json:"relationships,omitempty"`
 }
 
 var rowPlaceholder = regexp.MustCompile(`\{\{\s*\.?([A-Za-z_][A-Za-z0-9_]{0,62})\s*\}\}`)
@@ -96,7 +101,44 @@ func parseRowSettings(cfg *types.DataSourceConfig) (RowSettings, error) {
 	if err := validateQueryMappings(s.QueryMappings); err != nil {
 		return s, err
 	}
+	if err := validateRelationships(s.Relationships); err != nil {
+		return s, err
+	}
 	return s, nil
+}
+
+// validateRelationships checks the administrator-configured table relationships
+// used to gate multi-table JOINs in the Text-to-SQL path. Endpoints must be
+// identifier-safe and non-sensitive; live column/table existence is enforced by
+// the query parser at bind/resolve time, so a misconfigured reference surfaces
+// as a read-only query error, never an injection.
+func validateRelationships(rels []relationship) error {
+	if len(rels) > 100 {
+		return errors.New("too many database relationships")
+	}
+	seen := map[string]bool{}
+	for _, r := range rels {
+		if len(r.Description) > 1024 || !utf8.ValidString(r.Description) ||
+			strings.Contains(r.Description, "{{") || strings.Contains(r.Description, "}}") {
+			return errors.New("invalid database relationship description")
+		}
+		if !identifier.MatchString(r.From.Schema) || !identifier.MatchString(r.From.Table) ||
+			!identifier.MatchString(r.From.Column) || sensitiveColumn.MatchString(r.From.Column) ||
+			!identifier.MatchString(r.To.Schema) || !identifier.MatchString(r.To.Table) ||
+			!identifier.MatchString(r.To.Column) || sensitiveColumn.MatchString(r.To.Column) {
+			return errors.New("relationship endpoints must be non-sensitive identifiers")
+		}
+		if r.From == r.To {
+			return errors.New("relationship must link two distinct columns")
+		}
+		key := r.From.label() + "|" + r.To.label()
+		reverse := r.To.label() + "|" + r.From.label()
+		if seen[key] || seen[reverse] {
+			return errors.New("duplicate relationship")
+		}
+		seen[key] = true
+	}
+	return nil
 }
 
 func validateQueryMappings(mappings []QueryMapping) error {
@@ -125,6 +167,13 @@ func validateQueryMappings(mappings []QueryMapping) error {
 		}
 		for name := range mapping.ColumnEnums {
 			selected[name] = true
+		}
+		var jsonColumns []string
+		for name := range mapping.JSONKeys {
+			jsonColumns = append(jsonColumns, name)
+		}
+		if err := validateJSONKeys(mapping.JSONKeys, mapping.JSONKeyDescriptions, jsonColumns); err != nil {
+			return err
 		}
 		for name := range selected {
 			if !identifier.MatchString(name) || sensitiveColumn.MatchString(name) {
@@ -267,6 +316,9 @@ func validateRowMappings(prefix string, s RowSettings) error {
 		}
 		columns, err := m.columns()
 		if err != nil {
+			return err
+		}
+		if err := validateJSONKeys(m.JSONKeys, m.JSONKeyDescriptions, columns); err != nil {
 			return err
 		}
 		for _, name := range columns {
@@ -481,6 +533,20 @@ func renderRow(m RowMapping, values map[string]any, kinds map[string]string, mys
 	for _, vf := range m.Fields {
 		virtualByName[vf.Name] = vf
 	}
+	columnText := func(name string) (string, error) {
+		if keys := m.JSONKeys[name]; len(keys) > 0 {
+			text, err := selectedJSONText(values[name], keys)
+			if err != nil || text == "" || len(m.JSONKeyDescriptions[name]) == 0 {
+				return text, err
+			}
+			descriptions, err := json.Marshal(m.JSONKeyDescriptions[name])
+			if err != nil {
+				return "", fmt.Errorf("render JSON subfield meanings: %w", err)
+			}
+			return rowText("JSON subfield meanings: " + string(descriptions) + "\n" + text)
+		}
+		return rowColumnText(values[name], kinds[name], mysql)
+	}
 	render := func(template string, explainEnums bool) (string, error) {
 		var out strings.Builder
 		position := 0
@@ -496,7 +562,7 @@ func renderRow(m RowMapping, values map[string]any, kinds map[string]string, mys
 					return "", err
 				}
 			} else {
-				text, err = rowColumnText(values[name], kinds[name], mysql)
+				text, err = columnText(name)
 				if err != nil {
 					return "", err
 				}
@@ -534,7 +600,7 @@ func renderRow(m RowMapping, values map[string]any, kinds map[string]string, mys
 	item.Content = []byte(body)
 	item.FileName = hex.EncodeToString(sha256Sum([]byte(item.ExternalID))) + ".md"
 	for _, name := range m.MetadataColumns {
-		text, err := rowColumnText(values[name], kinds[name], mysql)
+		text, err := columnText(name)
 		if err != nil {
 			return item, "", err
 		}
@@ -628,6 +694,15 @@ AND a.attnum>0 AND NOT a.attisdropped AND has_column_privilege(c.oid,a.attnum,'S
 	for _, vf := range m.Fields {
 		virtualSources[vf.Column] = true
 	}
+	directColumns := map[string]bool{m.PrimaryKey: true, m.UpdatedAt: true, m.DeletedColumn: true}
+	for _, name := range append(slices.Clone(m.MetadataColumns), m.SelectedColumns...) {
+		directColumns[name] = true
+	}
+	for _, template := range []string{m.TitleTemplate, m.BodyTemplate} {
+		for _, match := range rowPlaceholder.FindAllStringSubmatch(template, -1) {
+			directColumns[match[1]] = true
+		}
+	}
 	for _, name := range t.Columns {
 		kind, exists := kinds[name]
 		if !exists {
@@ -636,14 +711,21 @@ AND a.attnum>0 AND NOT a.attisdropped AND has_column_privilege(c.oid,a.attnum,'S
 		if sensitiveColumn.MatchString(name) {
 			return nil, fmt.Errorf("row mapping column %q is sensitive", name)
 		}
+		if len(m.JSONKeys[name]) > 0 {
+			if !rowJsonType(kind) {
+				return nil, fmt.Errorf("JSON subfield selection column %q must have JSON/JSONB type", name)
+			}
+			continue
+		}
 		if rowScalarType(kind) {
 			continue
 		}
-		// Non-scalar columns are admitted only when they are the JSON/JSONB
-		// source of a configured virtual field; their values are extracted into
-		// scalar text at render time, never rendered or queried as raw JSON.
-		if virtualSources[name] && rowJsonType(kind) {
+		// Virtual fields still read their JSON source without exposing it.
+		if virtualSources[name] && rowJsonType(kind) && !directColumns[name] {
 			continue
+		}
+		if rowJsonType(kind) {
+			return nil, fmt.Errorf("row mapping JSON column %q requires explicit json_keys path selection; configure allowed JSON paths in the sync field editor", name)
 		}
 		return nil, fmt.Errorf("row mapping column %q has unsupported type %q", name, kind)
 	}

@@ -25,11 +25,12 @@ var identifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
 var sensitiveColumn = regexp.MustCompile(`(?i)(password|passwd|secret|token|credential|private_?key|api_?key|authorization|access_?key|ssn|social_?security|credit_?card|card_?number|cvv)`)
 
 type table struct {
-	Schema        string            `json:"schema"`
-	Name          string            `json:"name"`
-	Columns       []string          `json:"columns"`
-	ColumnTypes   map[string]string `json:"-"`
-	VirtualFields []VirtualField    `json:"-"`
+	Schema        string              `json:"schema"`
+	Name          string              `json:"name"`
+	Columns       []string            `json:"columns"`
+	ColumnTypes   map[string]string   `json:"-"`
+	VirtualFields []VirtualField      `json:"-"`
+	JSONKeys      map[string][]string `json:"-"`
 }
 
 func (t table) label() string { return t.Schema + "." + t.Name }
@@ -44,8 +45,9 @@ func (r columnRef) tableLabel() string { return r.Schema + "." + r.Table }
 func (r columnRef) label() string      { return r.tableLabel() + "." + r.Column }
 
 type relationship struct {
-	From columnRef `json:"from"`
-	To   columnRef `json:"to"`
+	From        columnRef `json:"from"`
+	To          columnRef `json:"to"`
+	Description string    `json:"description,omitempty"`
 }
 
 type endpoint struct {
@@ -67,6 +69,7 @@ type catalog struct {
 	columns      func(context.Context, table) ([]column, error)
 	queryColumns func(context.Context, table) ([]column, error)
 	columnTypes  func(context.Context, table) ([]column, error)
+	foreignKeys  func(context.Context) ([]relationship, error)
 	close        func()
 }
 
@@ -314,9 +317,25 @@ func (c *Connector) ListResources(ctx context.Context, cfg *types.DataSourceConf
 	if parentID == "" {
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		tables, err := c.discoverTables(ctx, target, password)
+		conn, err := c.open(ctx, target, password)
 		if err != nil {
 			return nil, err
+		}
+		defer conn.close()
+		tables, err := conn.tables(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(tables) > maxDiscoveredTables {
+			return nil, errors.New("database schema exceeds the supported table limit")
+		}
+		var foreignKeys []relationship
+		if !types.IsDatabaseDictionary(c.kind) && conn.foreignKeys != nil {
+			discovered, err := conn.foreignKeys(ctx)
+			if err != nil {
+				return nil, err
+			}
+			foreignKeys = visibleForeignKeys(tables, discovered)
 		}
 		for resourceID, t := range c.resources(endpoint{Tables: tables}) {
 			resource := types.Resource{ExternalID: resourceID, Name: t.label(), Type: "table"}
@@ -327,7 +346,13 @@ func (c *Connector) ListResources(ctx context.Context, cfg *types.DataSourceConf
 						sensitive = append(sensitive, name)
 					}
 				}
-				resource.Metadata = map[string]interface{}{"columns": t.Columns, "sensitive_columns": sensitive}
+				tableKeys := make([]relationship, 0)
+				for _, rel := range foreignKeys {
+					if rel.From.tableLabel() == t.label() {
+						tableKeys = append(tableKeys, rel)
+					}
+				}
+				resource.Metadata = map[string]interface{}{"columns": t.Columns, "column_types": t.ColumnTypes, "sensitive_columns": sensitive, "foreign_keys": tableKeys}
 			}
 			out = append(out, resource)
 		}
@@ -464,6 +489,7 @@ func (c *Connector) QuerySchema(ctx context.Context, cfg *types.DataSourceConfig
 	defer cancel()
 	mappings := map[string]RowMapping{}
 	queryMappings := map[string]QueryMapping{}
+	var relationships []relationship
 	if !types.IsDatabaseDictionary(c.kind) {
 		settings, err := parseRowSettings(cfg)
 		if err != nil {
@@ -482,11 +508,13 @@ func (c *Connector) QuerySchema(ctx context.Context, cfg *types.DataSourceConfig
 		for _, mapping := range settings.QueryMappings {
 			queryMappings[mapping.ResourceID] = mapping
 		}
+		relationships = settings.Relationships
 	}
 	e, err = c.selectedQueryTables(ctx, e, password, ids, queryMappings)
 	if err != nil {
 		return nil, err
 	}
+	e = c.attachRelationships(e, relationships)
 	var result []types.Resource
 	for resourceID, t := range c.resources(e) {
 		if len(t.Columns) == 0 {
@@ -530,12 +558,46 @@ func (c *Connector) QuerySchema(ctx context.Context, cfg *types.DataSourceConfig
 			cols = append(cols, vf.Name)
 			colTypes[vf.Name] = string(vf.Type)
 		}
+		tableRels := make([]string, 0)
+		for _, r := range e.Relationships {
+			if r.From.tableLabel() == t.label() || r.To.tableLabel() == t.label() {
+				label := r.From.label() + " → " + r.To.label()
+				if r.Description != "" {
+					label += " (" + r.Description + ")"
+				}
+				tableRels = append(tableRels, label)
+			}
+		}
 		result = append(result, types.Resource{ExternalID: resourceID, Name: t.label(), Type: "table",
 			Metadata: map[string]interface{}{"columns": cols, "column_types": colTypes,
-				"description": queryMapping.Description, "column_descriptions": descriptions, "column_enums": enums, "relationships": []string{}}})
+				"description": queryMapping.Description, "column_descriptions": descriptions, "column_enums": enums, "relationships": tableRels,
+				"json_keys": t.JSONKeys, "json_key_descriptions": queryMapping.JSONKeyDescriptions}})
 	}
 	slices.SortFunc(result, func(a, b types.Resource) int { return strings.Compare(a.Name, b.Name) })
 	return result, nil
+}
+
+// attachRelationships keeps only the configured relationships whose both
+// endpoints are among the selected query tables and attaches them to the
+// endpoint so the query parser (querySpec.join) can gate multi-table JOINs on
+// the administrator-approved whitelist. Relationships referencing unselected
+// tables are dropped, so the LLM cannot reach a table outside its query scope.
+func (c *Connector) attachRelationships(e endpoint, rels []relationship) endpoint {
+	if len(rels) == 0 {
+		return e
+	}
+	selected := make(map[string]bool, len(e.Tables))
+	for _, t := range e.Tables {
+		selected[t.label()] = true
+	}
+	filtered := make([]relationship, 0, len(rels))
+	for _, r := range rels {
+		if selected[r.From.tableLabel()] && selected[r.To.tableLabel()] {
+			filtered = append(filtered, r)
+		}
+	}
+	e.Relationships = filtered
+	return e
 }
 
 func (c *Connector) FetchAll(ctx context.Context, cfg *types.DataSourceConfig, ids []string) ([]types.FetchedItem, error) {

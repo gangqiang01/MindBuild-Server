@@ -23,6 +23,250 @@ func testQueryEndpoint() endpoint {
 	}
 }
 
+func TestJSONResultColumnsAreProjectionOnly(t *testing.T) {
+	for _, mysql := range []bool{false, true} {
+		t.Run(map[bool]string{false: "postgres", true: "mysql"}[mysql], func(t *testing.T) {
+			e := endpoint{Tables: []table{{
+				Schema: "app", Name: "products", Columns: []string{"name", "recommended_devices"},
+				JSONKeys: map[string][]string{"recommended_devices": {"name", "url", "reason"}},
+			}}}
+			for _, text := range []string{
+				"SELECT name, recommended_devices AS devices FROM products WHERE name = 'visionStudio' ORDER BY name",
+				"SELECT * FROM products",
+			} {
+				spec, err := prepareDictionaryQuery(mysql, e, text)
+				require.NoError(t, err, text)
+				require.Len(t, spec.jsonColumns, 1)
+			}
+			for _, text := range []string{
+				"SELECT DISTINCT recommended_devices FROM products",
+				"SELECT COUNT(recommended_devices) FROM products",
+				"SELECT name FROM products WHERE recommended_devices IS NULL",
+				"SELECT name FROM products WHERE recommended_devices = '[]'",
+				"SELECT recommended_devices AS devices FROM products ORDER BY devices",
+				"SELECT name FROM products ORDER BY products.recommended_devices",
+				"SELECT recommended_devices FROM products GROUP BY recommended_devices",
+				"SELECT name FROM products GROUP BY name HAVING MIN(recommended_devices) IS NULL",
+				"SELECT recommended_devices->'name' FROM products",
+				"SELECT JSON_EXTRACT(recommended_devices, '$[0].name') FROM products",
+			} {
+				_, err := prepareDictionaryQuery(mysql, e, text)
+				require.Error(t, err, text)
+			}
+			e.Relationships = []relationship{{
+				From: columnRef{"app", "products", "recommended_devices"},
+				To:   columnRef{"app", "products", "name"},
+			}}
+			_, err := prepareDictionaryQuery(mysql, e,
+				"SELECT a.name FROM products a JOIN products b ON a.recommended_devices = b.name")
+			require.ErrorContains(t, err, "join_not_allowed")
+		})
+	}
+}
+
+func TestJSONQueryReturnsOnlySelectedKeysAfterLiveCatalogChecks(t *testing.T) {
+	for _, mysql := range []bool{false, true} {
+		t.Run(map[bool]string{false: "postgres", true: "mysql"}[mysql], func(t *testing.T) {
+			e := endpoint{Tables: []table{{
+				Schema: "app", Name: "products", Columns: []string{"name", "recommended_devices"},
+				JSONKeys: map[string][]string{"recommended_devices": {"name", "url", "reason"}},
+			}}}
+			spec, err := prepareDictionaryQuery(mysql, e,
+				"SELECT name, recommended_devices AS devices FROM products WHERE name = 'visionStudio' LIMIT 1")
+			require.NoError(t, err)
+			tx, mock := rowMockTx(t)
+			kind, nameType := "jsonb", "text"
+			catalogQuery := "SELECT a.attname"
+			if mysql {
+				kind, nameType, catalogQuery = "json", "varchar", "SELECT c.COLUMN_NAME"
+				mock.ExpectExec("SET SESSION max_execution_time").WillReturnResult(sqlmock.NewResult(0, 0))
+			} else {
+				mock.ExpectExec("SET LOCAL statement_timeout").WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectExec("SET LOCAL search_path").WillReturnResult(sqlmock.NewResult(0, 0))
+			}
+			expectCatalog := func() {
+				fixture := sqlmock.NewRows([]string{"name", "type", "extra"}).
+					AddRow("name", nameType, "").AddRow("recommended_devices", kind, "")
+				q := mock.ExpectQuery(catalogQuery)
+				if mysql {
+					q.WithArgs("app", "products", "app", "products")
+				} else {
+					q.WithArgs("app", "products")
+				}
+				q.WillReturnRows(fixture)
+			}
+			expectCatalog()
+			plan := `[{"Plan":{"Total Cost":1}}]`
+			if mysql {
+				plan = `{"query_block":{"table":{"rows_examined_per_scan":1,"rows_produced_per_join":1}}}`
+			}
+			mock.ExpectQuery("EXPLAIN").WillReturnRows(sqlmock.NewRows([]string{"plan"}).AddRow(plan))
+			expectCatalog()
+			// A large unselected key cannot cause truncation of the permitted array.
+			raw := `[{"name":"EKI-2528-C","url":"https://example.test/1","image":"` +
+				strings.Repeat("x", maxQueryCell+1) + `","reason":"R1"},` +
+				`{"name":"设备2","url":"https://example.test/2","image":null,"reason":"R2"},` +
+				`{"name":"设备3","url":"https://example.test/3","image":null,"reason":"R3"}]`
+			mock.ExpectQuery(regexp.QuoteMeta(spec.text)).WillReturnRows(
+				sqlmock.NewRows([]string{"name", "devices"}).AddRow("visionStudio", raw))
+			result, err := spec.run(context.Background(), tx)
+			require.NoError(t, err)
+			require.False(t, result.Truncated)
+			require.JSONEq(t, `[{"name":"EKI-2528-C","url":"https://example.test/1","reason":"R1"},
+				{"name":"设备2","url":"https://example.test/2","reason":"R2"},
+				{"name":"设备3","url":"https://example.test/3","reason":"R3"}]`, string(result.Rows[0][1].(json.RawMessage)))
+			encoded, err := json.Marshal(result)
+			require.NoError(t, err)
+			require.NotContains(t, string(encoded), "image")
+			mock.ExpectRollback()
+		})
+	}
+}
+
+func TestJSONQueryProjectionUsesConfiguredColumnsAndCurrentRowShape(t *testing.T) {
+	for _, mysql := range []bool{false, true} {
+		t.Run(map[bool]string{false: "postgres", true: "mysql"}[mysql], func(t *testing.T) {
+			e := endpoint{Tables: []table{{
+				Schema: "ops", Name: "events", Columns: []string{"measurements", "attributes"},
+				JSONKeys: map[string][]string{
+					"measurements": {"metric", "reading"},
+					"attributes":   {"zone", "active"},
+				},
+			}}}
+			for _, text := range []string{
+				"SELECT measurements AS series, attributes AS labels FROM ops.events",
+				"SELECT e.* FROM ops.events e",
+			} {
+				t.Run(text, func(t *testing.T) {
+					spec, err := prepareDictionaryQuery(mysql, e, text)
+					require.NoError(t, err)
+					db, mock, err := sqlmock.New()
+					require.NoError(t, err)
+					defer db.Close()
+					mock.ExpectQuery("results").WillReturnRows(sqlmock.NewRows(spec.labels).
+						AddRow(
+							`{"metric":"temperature","reading":23.75,"added_unapproved":{"nested":"hidden"}}`,
+							`[{"zone":"north","active":true,"other":1},{"zone":"south","active":false}]`,
+						).
+						AddRow(
+							[]byte(`[{"metric":"humidity","reading":60},{"metric":"count","reading":9007199254740993},{"metric":"offline","reading":null}]`),
+							[]byte(`{"zone":"west","active":null,"new_field":"hidden"}`),
+						).
+						AddRow(`[]`, `null`).
+						AddRow(`{"new_field":"hidden"}`, nil).
+						AddRow(`null`, `[]`))
+					rows, err := db.Query("results")
+					require.NoError(t, err)
+					defer rows.Close()
+					result, err := spec.collect(context.Background(), rows)
+					require.NoError(t, err)
+					require.False(t, result.Truncated)
+					encoded, err := json.Marshal(result.Rows)
+					require.NoError(t, err)
+					require.JSONEq(t, `[
+						[{"metric":"temperature","reading":23.75},
+						 [{"zone":"north","active":true},{"zone":"south","active":false}]],
+						[[{"metric":"humidity","reading":60},{"metric":"count","reading":9007199254740993},{"metric":"offline","reading":null}],
+						 {"zone":"west","active":null}],
+						[[],null],
+						[{},null],
+						[null,[]]
+					]`, string(encoded))
+					require.NotContains(t, string(encoded), "hidden")
+					require.Contains(t, string(encoded), "9007199254740993")
+					require.NoError(t, mock.ExpectationsWereMet())
+				})
+			}
+		})
+	}
+}
+
+func TestJSONQueryNestedPathsPreserveStructure(t *testing.T) {
+	for _, mysql := range []bool{false, true} {
+		t.Run(map[bool]string{false: "postgres", true: "mysql"}[mysql], func(t *testing.T) {
+			e := endpoint{Tables: []table{{
+				Schema: "ops", Name: "events", Columns: []string{"payload"},
+				JSONKeys: map[string][]string{"payload": {"/groups/members/code", "/groups/tags"}},
+			}}}
+			spec, err := prepareDictionaryQuery(mysql, e, "SELECT payload AS details FROM ops.events")
+			require.NoError(t, err)
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			mock.ExpectQuery("results").WillReturnRows(sqlmock.NewRows([]string{"details"}).AddRow(
+				`{"groups":[{"members":[{"code":"A","extra":"hidden"}],"tags":["X"]},{"members":[{},null],"tags":[]}],"unapproved":1}`))
+			rows, err := db.Query("results")
+			require.NoError(t, err)
+			defer rows.Close()
+			result, err := spec.collect(context.Background(), rows)
+			require.NoError(t, err)
+			require.JSONEq(t, `{"groups":[{"members":[{"code":"A"}],"tags":["X"]},{"members":[{},null],"tags":[]}]}`,
+				string(result.Rows[0][0].(json.RawMessage)))
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestJSONQueryCellPreservesStructureAndBounds(t *testing.T) {
+	cell := &queryCell{jsonKeys: []string{"name", "reason"}}
+	for _, value := range []any{
+		`[{"name":"A","reason":"R1"},{"name":"B","reason":"R2"}]`,
+		nil, `[]`, `null`, `{"name":9007199254740993,"reason":null}`,
+	} {
+		require.NoError(t, cell.Scan(value))
+		if value == nil {
+			require.Nil(t, cell.value)
+		} else {
+			require.JSONEq(t, value.(string), string(cell.value.(json.RawMessage)))
+		}
+	}
+	for _, invalid := range []string{
+		`not JSON`, `[{"name":"A"},1]`, `{"name":{"hidden":1}}`,
+		`{"reason":"` + strings.Repeat("x", maxQueryCell) + `"}`,
+	} {
+		require.ErrorContains(t, cell.Scan(invalid), "query_result_not_allowed")
+		require.Nil(t, cell.value)
+	}
+}
+
+func TestJSONQueryCatalogRecheckRejectsChangedOrGeneratedColumns(t *testing.T) {
+	for _, mysql := range []bool{false, true} {
+		for _, kind := range []string{"json", "text", "bytea", "missing", "generated"} {
+			t.Run(map[bool]string{false: "postgres/", true: "mysql/"}[mysql]+kind, func(t *testing.T) {
+				db, mock, err := sqlmock.New()
+				require.NoError(t, err)
+				defer db.Close()
+				table := table{Schema: "app", Name: "products",
+					JSONKeys: map[string][]string{"recommended_devices": {"name"}}}
+				spec := &querySpec{mysql: mysql, refs: map[columnRef]bool{{"app", "products", "recommended_devices"}: true}}
+				fixture := sqlmock.NewRows([]string{"name", "type", "extra"}).AddRow("name", "text", "")
+				extra := ""
+				typ := kind
+				if kind == "generated" {
+					typ, extra = "json", "s"
+					if mysql {
+						extra = "STORED GENERATED"
+					}
+				}
+				if kind != "missing" {
+					fixture.AddRow("recommended_devices", typ, extra)
+				}
+				mock.ExpectQuery("catalog").WillReturnRows(fixture)
+				rows, err := db.Query("catalog")
+				require.NoError(t, err)
+				defer rows.Close()
+				err = spec.verifyColumnTypes(rows, table)
+				if kind == "json" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "query_schema_not_allowed")
+				}
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
+	}
+}
+
 func TestReadQueryColumnsExcludesUnsupportedAndGeneratedFields(t *testing.T) {
 	for _, mysql := range []bool{false, true} {
 		t.Run(map[bool]string{false: "postgres", true: "mysql"}[mysql], func(t *testing.T) {
@@ -51,6 +295,14 @@ func TestReadQueryColumnsExcludesUnsupportedAndGeneratedFields(t *testing.T) {
 			require.Equal(t, []column{
 				{Name: "id", Type: types[0]}, {Name: "lastupdate", Type: types[3]}, {Name: "isonline", Type: types[4]},
 			}, columns)
+			mock.ExpectQuery("json_catalog").WillReturnRows(sqlmock.NewRows([]string{"name", "type", "extra"}).
+				AddRow("recommended_devices", "json", "").AddRow("computed_json", "json", generated))
+			jsonRows, err := db.Query("json_catalog")
+			require.NoError(t, err)
+			defer jsonRows.Close()
+			all, err := readAllQueryColumns(jsonRows, mysql)
+			require.NoError(t, err)
+			require.Equal(t, []column{{Name: "recommended_devices", Type: "json"}}, all)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}

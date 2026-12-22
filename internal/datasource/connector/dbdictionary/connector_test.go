@@ -28,6 +28,73 @@ func testCredentials() map[string]any {
 	}
 }
 
+func TestQuerySchemaJSONRequiresExplicitSubfieldSelection(t *testing.T) {
+	useSSRFWhitelist(t, "10.12.34.56")
+	for _, mysql := range []bool{false, true} {
+		t.Run(map[bool]string{false: "postgres", true: "mysql"}[mysql], func(t *testing.T) {
+			c := NewPostgresDatabaseConnector()
+			if mysql {
+				c = NewMySQLDatabaseConnector()
+			}
+			kind := "json"
+			c.open = func(context.Context, endpoint, string) (catalog, error) {
+				return catalog{
+					tables: func(context.Context) ([]table, error) {
+						return []table{{Schema: "app", Name: "products", Columns: []string{"name", "recommended_devices"}}}, nil
+					},
+					queryColumns: func(context.Context, table) ([]column, error) {
+						return []column{{Name: "name", Type: "text"}}, nil
+					},
+					columnTypes: func(context.Context, table) ([]column, error) {
+						return []column{{Name: "name", Type: "text"}, {Name: "recommended_devices", Type: kind}}, nil
+					},
+					close: func() {},
+				}, nil
+			}
+			id := c.resourcePrefix + "app.products"
+			cfg := &types.DataSourceConfig{Type: c.kind, Credentials: testCredentials(), ResourceIDs: []string{id},
+				Settings: map[string]any{"sync_enabled": false, "mappings": []RowMapping{{
+					ResourceID: id, PrimaryKey: "name", TitleTemplate: "{{name}}", BodyTemplate: "{{recommended_devices}}",
+					SelectedColumns: []string{"recommended_devices"}, JSONKeys: map[string][]string{"recommended_devices": {"name"}},
+				}}}}
+			schema, err := c.QuerySchema(context.Background(), cfg)
+			require.NoError(t, err)
+			require.Equal(t, []string{"name"}, schema[0].Metadata["columns"])
+			_, _, _, err = c.prepareQuery(context.Background(), cfg, "SELECT recommended_devices FROM app.products")
+			require.ErrorContains(t, err, "column_not_allowed")
+			mapping := QueryMapping{
+				ResourceID: id, ColumnDescriptions: map[string]string{"recommended_devices": "Supported devices"},
+				JSONKeys:            map[string][]string{"recommended_devices": {"name", "url", "reason"}},
+				JSONKeyDescriptions: map[string]map[string]string{"recommended_devices": {"reason": "Recommendation reason"}},
+			}
+			cfg.Settings["query_mappings"] = []QueryMapping{mapping}
+			schema, err = c.QuerySchema(context.Background(), cfg)
+			require.NoError(t, err)
+			require.Equal(t, []string{"name", "recommended_devices"}, schema[0].Metadata["columns"])
+			require.Equal(t, mapping.JSONKeys, schema[0].Metadata["json_keys"])
+			require.Equal(t, mapping.JSONKeyDescriptions, schema[0].Metadata["json_key_descriptions"])
+			_, _, _, err = c.prepareQuery(context.Background(), cfg, "SELECT recommended_devices FROM app.products")
+			require.NoError(t, err)
+			mapping.JSONKeys = map[string][]string{"recommended_devices": {"/specs/options/code", "/labels"}}
+			mapping.JSONKeyDescriptions = map[string]map[string]string{"recommended_devices": {"/specs/options/code": "Option code"}}
+			cfg.Settings["query_mappings"] = []QueryMapping{mapping}
+			schema, err = c.QuerySchema(context.Background(), cfg)
+			require.NoError(t, err)
+			require.Equal(t, mapping.JSONKeys, schema[0].Metadata["json_keys"])
+			require.Equal(t, mapping.JSONKeyDescriptions, schema[0].Metadata["json_key_descriptions"])
+			_, _, _, err = c.prepareQuery(context.Background(), cfg, "SELECT recommended_devices FROM app.products")
+			require.NoError(t, err)
+			kind = "blob"
+			_, err = c.QuerySchema(context.Background(), cfg)
+			require.ErrorContains(t, err, "readable JSON/JSONB")
+			mapping.JSONKeys = map[string][]string{"recommended_devices": {"api_token"}}
+			cfg.Settings["query_mappings"] = []QueryMapping{mapping}
+			_, err = parseRowSettings(cfg)
+			require.ErrorContains(t, err, "non-sensitive identifiers")
+		})
+	}
+}
+
 func TestValidateQueryOnlyWithEmptyFieldMapping(t *testing.T) {
 	useSSRFWhitelist(t, "10.12.34.56")
 	connector := NewPostgresDatabaseConnector()

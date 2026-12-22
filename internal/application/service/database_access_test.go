@@ -276,6 +276,33 @@ func TestDatabaseChatPlan(t *testing.T) {
 	}
 }
 
+func TestDatabaseChatPlanProductAttributesUseTextRecords(t *testing.T) {
+	const question = "Original user question:\nvisionStudio这个产品支持哪些设备\nContext-resolved rewrite:\nVision Studio产品支持哪些设备"
+	const sqlText = "SELECT name, description, chips FROM tsu.products WHERE name = 'visionStudio'"
+	model := &databaseSQLChatFixture{response: &types.ChatResponse{
+		Content: `{"use_database":true,"data_source_id":"products-source","sql":"` + sqlText + `"}`,
+	}}
+	svc := &DatabaseAccess{models: databaseSQLModelFixture{
+		model: model, metadata: &types.Model{ID: "summary-model", Type: types.ModelTypeKnowledgeQA},
+	}}
+	sources := []databaseSourceRef{{ID: "products-source", Name: "Products", Type: types.ConnectorTypePostgresDatabase}}
+	schemas := []json.RawMessage{json.RawMessage(`{"data_source_id":"products-source","schema":[{
+		"name":"tsu.products","metadata":{
+			"columns":["name","description","chips"],
+			"column_types":{"name":"varchar","description":"text","chips":"text"},
+			"column_descriptions":{"name":"Product name","description":"Product description"}
+		}}]}`)}
+	plan, err := svc.requestDatabaseChatPlan(context.Background(), "summary-model", question, sources, schemas)
+	require.NoError(t, err)
+	require.NotNil(t, plan, "textual product attributes must be usable as database evidence")
+	require.Equal(t, sqlText, plan.SQL)
+	require.Contains(t, model.messages[0].Content, "supported devices/platforms/chipsets")
+	require.Contains(t, model.messages[0].Content, "even when the answer is prose")
+	require.Contains(t, model.messages[0].Content, "preserve entity names from the original wording")
+	require.Contains(t, model.messages[1].Content, question)
+	require.Contains(t, model.messages[1].Content, `"chips":"text"`)
+}
+
 func TestDatabaseSQLDraftRejectsUnavailableOrNonChatModel(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
